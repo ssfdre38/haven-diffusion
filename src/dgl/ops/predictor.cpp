@@ -163,10 +163,12 @@ namespace sd::dgl::ops {
     }
 
     struct RegionalWeightPlan {
-        int64_t width  = 0;
-        int64_t height = 0;
+        int64_t width    = 0;
+        int64_t height   = 0;
         bool base_active = true;
+        std::array<float, 4> base_box = {0.f, 0.f, 1.f, 1.f};
         std::vector<float> base;
+        std::vector<float> inv_l2;
         std::vector<std::vector<float>> regions;
         std::vector<bool> region_active;
     };
@@ -194,6 +196,7 @@ namespace sd::dgl::ops {
         const size_t plane = static_cast<size_t>(width) * static_cast<size_t>(height);
         const size_t count = node.regions.size();
         plan.base.assign(plane, 0.f);
+        plan.inv_l2.assign(plane, 1.f);
         plan.regions.assign(count, std::vector<float>(plane, 0.f));
         plan.region_active.assign(count, false);
 
@@ -211,7 +214,13 @@ namespace sd::dgl::ops {
             }
         }
 
-        bool any_base = false;
+        // Standard base weight <= 0.25 concentrates base on gaps & feather seams so region cores stay undiluted and base crops tightly.
+        const bool gutter_only = node.base_weight <= 0.25f;
+        bool any_base          = false;
+        int64_t min_bx         = width;
+        int64_t min_by         = height;
+        int64_t max_bx         = -1;
+        int64_t max_by         = -1;
         for (int64_t iy = 0; iy < height; ++iy) {
             for (int64_t ix = 0; ix < width; ++ix) {
                 const size_t idx = static_cast<size_t>(iy) * static_cast<size_t>(width) + static_cast<size_t>(ix);
@@ -223,27 +232,50 @@ namespace sd::dgl::ops {
                     plan.regions[k][idx] = w;
                     sum_r += w;
                 }
-                const float w_base = std::max(node.base_weight, 1.f - sum_r);
+                const float gap    = std::max(0.f, 1.f - sum_r);
+                const float seam   = (gutter_only && sum_r < 0.999f) ? node.base_weight : (gutter_only ? 0.f : node.base_weight);
+                const float w_base = std::max(gap, seam);
                 const float total  = sum_r + w_base;
                 if (total > 1e-6f) {
                     const float inv = 1.f / total;
                     const float nb  = w_base * inv;
                     plan.base[idx]  = nb;
-                    if (nb > 1e-5f)
+                    if (nb > 1e-5f) {
                         any_base = true;
+                        min_bx   = std::min(min_bx, ix);
+                        min_by   = std::min(min_by, iy);
+                        max_bx   = std::max(max_bx, ix);
+                        max_by   = std::max(max_by, iy);
+                    }
+                    float sum_sq = nb * nb;
                     for (size_t k = 0; k < count; ++k) {
-                        const float nr = plan.regions[k][idx] * inv;
+                        const float nr       = plan.regions[k][idx] * inv;
                         plan.regions[k][idx] = nr;
+                        sum_sq += nr * nr;
                         if (nr > 1e-5f)
                             plan.region_active[k] = true;
                     }
+                    plan.inv_l2[idx] = std::min(1.35f, 1.f / std::sqrt(std::max(0.25f, sum_sq)));
                 } else {
-                    plan.base[idx] = 1.f;
-                    any_base       = true;
+                    plan.base[idx]   = 1.f;
+                    plan.inv_l2[idx] = 1.f;
+                    any_base         = true;
+                    min_bx           = std::min(min_bx, ix);
+                    min_by           = std::min(min_by, iy);
+                    max_bx           = std::max(max_bx, ix);
+                    max_by           = std::max(max_by, iy);
                 }
             }
         }
         plan.base_active = any_base;
+        if (any_base && max_bx >= min_bx && max_by >= min_by) {
+            plan.base_box = {
+                static_cast<float>(min_bx) / static_cast<float>(width),
+                static_cast<float>(min_by) / static_cast<float>(height),
+                static_cast<float>(max_bx + 1) / static_cast<float>(width),
+                static_cast<float>(max_by + 1) / static_cast<float>(height),
+            };
+        }
         return plan;
     }
 
@@ -757,6 +789,114 @@ namespace sd::dgl::ops {
             return check(check, predictor);
         }
 
+        static Tensor<float> crop_spatial_tensor(const Tensor<float>& src, int64_t tx0, int64_t ty0, int64_t tw, int64_t th) {
+            const auto& shape = src.shape();
+            const int64_t width  = shape[0];
+            const int64_t height = shape[1];
+            const size_t plane   = static_cast<size_t>(width) * static_cast<size_t>(height);
+            const size_t t_plane = static_cast<size_t>(tw) * static_cast<size_t>(th);
+            const size_t outer   = static_cast<size_t>(src.numel()) / plane;
+            auto tile_shape      = shape;
+            tile_shape[0]        = tw;
+            tile_shape[1]        = th;
+            Tensor<float> x_tile(tile_shape);
+            const float* sp0 = src.data();
+            float* dp0       = x_tile.data();
+            for (size_t s = 0; s < outer; ++s) {
+                const float* sp = sp0 + s * plane;
+                float* dp       = dp0 + s * t_plane;
+                for (int64_t ly = 0; ly < th; ++ly) {
+                    const float* row_src = sp + static_cast<size_t>(ty0 + ly) * static_cast<size_t>(width) + static_cast<size_t>(tx0);
+                    float* row_dst       = dp + static_cast<size_t>(ly) * static_cast<size_t>(tw);
+                    std::copy_n(row_src, static_cast<size_t>(tw), row_dst);
+                }
+            }
+            return x_tile;
+        }
+
+        static bool compute_tile_crop_window(const std::array<float, 4>& box, float margin, int64_t width, int64_t height,
+                                             int64_t& tx0, int64_t& ty0, int64_t& tw, int64_t& th) {
+            constexpr int64_t kAlign   = 8;
+            constexpr int64_t kMinTile = 24;
+            const int64_t lx0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor((box[0] - margin) * width)));
+            const int64_t lx1 = std::min<int64_t>(width, static_cast<int64_t>(std::ceil((box[2] + margin) * width)));
+            const int64_t ly0 = std::max<int64_t>(0, static_cast<int64_t>(std::floor((box[1] - margin) * height)));
+            const int64_t ly1 = std::min<int64_t>(height, static_cast<int64_t>(std::ceil((box[3] + margin) * height)));
+            auto snap_axis = [&](int64_t lo, int64_t hi, int64_t limit, int64_t& out_lo, int64_t& out_hi) {
+                out_lo = (lo / kAlign) * kAlign;
+                out_hi = std::min(limit, ((hi + kAlign - 1) / kAlign) * kAlign);
+                if (out_hi - out_lo < kMinTile && limit >= kMinTile) {
+                    const int64_t need   = kMinTile - (out_hi - out_lo);
+                    const int64_t grow_l = std::min(out_lo, ((need / 2 + kAlign - 1) / kAlign) * kAlign);
+                    out_lo -= grow_l;
+                    out_hi = std::min(limit, out_lo + kMinTile);
+                    out_lo = std::max<int64_t>(0, ((out_hi - kMinTile) / kAlign) * kAlign);
+                }
+            };
+            int64_t tx1 = width, ty1 = height;
+            snap_axis(lx0, lx1, width, tx0, tx1);
+            snap_axis(ly0, ly1, height, ty0, ty1);
+            tw = tx1 - tx0;
+            th = ty1 - ty0;
+            return tw >= kMinTile && th >= kMinTile &&
+                   (tw % kAlign) == 0 && (th % kAlign) == 0 &&
+                   static_cast<size_t>(tw * th * 4) <= static_cast<size_t>(width * height * 3);
+        }
+
+        struct SimpleTileCfg {
+            const Predictor* predictor = nullptr;
+            const ModelPredictor* pos  = nullptr;
+            const ModelPredictor* neg  = nullptr;
+            float scale                = 1.f;
+            int64_t tx0                = 0;
+            int64_t ty0                = 0;
+            int64_t tw                 = 0;
+            int64_t th                 = 0;
+            const std::vector<float>* weight = nullptr;
+        };
+
+        bool extract_simple_tile_cfg(const Predictor& branch, SimpleTileCfg& out) const {
+            const auto& selected = selected_predictor(branch, sigma_, step_);
+            const auto* cfg_node = std::get_if<CfgPredictor>(&selected.node);
+            if (!cfg_node || cfg_node->branches.image_only)
+                return false;
+            out.scale = cfg_node->branches.scale_at(step_.index);
+            const auto& p_branch = active_branch(*cfg_node->branches.positive);
+            const auto& n_branch = active_branch(*cfg_node->branches.negative);
+            out.pos              = std::get_if<ModelPredictor>(&p_branch.node);
+            out.neg              = std::get_if<ModelPredictor>(&n_branch.node);
+            if (!out.pos || !out.neg || out.pos == out.neg ||
+                &out.pos->dit() != &out.neg->dit() || !sd_version_is_unet(out.pos->dit().version()) ||
+                !out.pos->resolved_parameterization().compatible_forward(out.neg->resolved_parameterization()) ||
+                out.pos->circular_x != out.neg->circular_x || out.pos->circular_y != out.neg->circular_y ||
+                out.pos->model->motion || out.neg->model->motion ||
+                out.pos->controls || out.neg->controls ||
+                out.pos->ip_adapters || out.neg->ip_adapters ||
+                out.pos->pulid || out.neg->pulid ||
+                out.pos->options.transform || out.neg->options.transform ||
+                !out.pos->references.empty() || !out.neg->references.empty() ||
+                !out.pos->condition.c_ref_images.empty() || !out.neg->condition.c_ref_images.empty() ||
+                !out.pos->condition.c_concat.empty() || !out.neg->condition.c_concat.empty() ||
+                !compatible_condition_tensors(out.pos->condition.c_crossattn, out.neg->condition.c_crossattn, 3) ||
+                !compatible_condition_tensors(out.pos->condition.c_vector, out.neg->condition.c_vector, 2)) {
+                return false;
+            }
+            return true;
+        }
+
+        static Tensor<float> concat_condition_list(const std::vector<const Tensor<float>*>& tensors, size_t rank) {
+            if (tensors.empty() || tensors[0]->empty())
+                return {};
+            auto shape = tensors[0]->shape();
+            shape.resize(rank, 1);
+            shape.back() = static_cast<int64_t>(tensors.size());
+            Tensor<float> result(shape);
+            auto it = result.values().begin();
+            for (const Tensor<float>* t : tensors)
+                it = std::copy(t->values().begin(), t->values().end(), it);
+            return result;
+        }
+
         Result regional(const RegionalPredictor& node) {
             const auto& shape = x_.shape();
             if (x_.dim() < 2 || node.regions.empty())
@@ -803,67 +943,152 @@ namespace sd::dgl::ops {
                 }
             };
 
-            if (cached.base_active)
-                accumulate(denoised(*node.base), cached.base);
-
-            constexpr int64_t kAlign   = 8;
-            constexpr int64_t kMinTile = 24;
-            for (size_t k = 0; k < node.regions.size(); ++k) {
-                if (!cached.region_active[k])
-                    continue;
-                const auto& r       = node.regions[k];
-                const float half_f  = std::max(1e-4f, r.feather * 0.5f);
-                const int64_t lx0   = std::max<int64_t>(0, static_cast<int64_t>(std::floor((r.box[0] - half_f) * width)));
-                const int64_t lx1   = std::min<int64_t>(width, static_cast<int64_t>(std::ceil((r.box[2] + half_f) * width)));
-                const int64_t ly0   = std::max<int64_t>(0, static_cast<int64_t>(std::floor((r.box[1] - half_f) * height)));
-                const int64_t ly1   = std::min<int64_t>(height, static_cast<int64_t>(std::ceil((r.box[3] + half_f) * height)));
-
-                auto snap_axis = [&](int64_t lo, int64_t hi, int64_t limit, int64_t& out_lo, int64_t& out_hi) {
-                    out_lo = (lo / kAlign) * kAlign;
-                    out_hi = std::min(limit, ((hi + kAlign - 1) / kAlign) * kAlign);
-                    if (out_hi - out_lo < kMinTile && limit >= kMinTile) {
-                        const int64_t need = kMinTile - (out_hi - out_lo);
-                        const int64_t grow_l = std::min(out_lo, ((need / 2 + kAlign - 1) / kAlign) * kAlign);
-                        out_lo -= grow_l;
-                        out_hi = std::min(limit, out_lo + kMinTile);
-                        out_lo = std::max<int64_t>(0, ((out_hi - kMinTile) / kAlign) * kAlign);
-                    }
-                };
-                int64_t tx0 = 0, tx1 = width, ty0 = 0, ty1 = height;
-                snap_axis(lx0, lx1, width, tx0, tx1);
-                snap_axis(ly0, ly1, height, ty0, ty1);
-                const int64_t tw = tx1 - tx0;
-                const int64_t th = ty1 - ty0;
-
-                const bool use_tile = tw >= kMinTile && th >= kMinTile &&
-                                      (tw % kAlign) == 0 && (th % kAlign) == 0 &&
-                                      static_cast<size_t>(tw * th * 4) <= static_cast<size_t>(width * height * 3) &&
-                                      predictor_supports_tile_crop(*r.predictor);
-                if (use_tile) {
-                    // Run UNet natively on the cropped region sub-tile so subjects center in-box at lower FLOPs.
-                    auto tile_shape     = shape;
-                    tile_shape[0]       = tw;
-                    tile_shape[1]       = th;
-                    Tensor<float> x_tile(tile_shape);
-                    const size_t t_plane = static_cast<size_t>(tw) * static_cast<size_t>(th);
-                    const float* src     = x_.data();
-                    float* dst           = x_tile.data();
-                    for (size_t s = 0; s < outer; ++s) {
-                        const float* sp = src + s * plane;
-                        float* dp       = dst + s * t_plane;
-                        for (int64_t ly = 0; ly < th; ++ly) {
-                            const float* row_src = sp + static_cast<size_t>(ty0 + ly) * static_cast<size_t>(width) + static_cast<size_t>(tx0);
-                            float* row_dst       = dp + static_cast<size_t>(ly) * static_cast<size_t>(tw);
-                            std::copy_n(row_src, static_cast<size_t>(tw), row_dst);
-                        }
-                    }
+            auto eval_branch = [&](const Predictor& branch, const std::array<float, 4>& box, float margin, const std::vector<float>& w, bool allow_tile) {
+                int64_t tx0 = 0, ty0 = 0, tw = width, th = height;
+                if (allow_tile && compute_tile_crop_window(box, margin, width, height, tx0, ty0, tw, th) &&
+                    predictor_supports_tile_crop(branch)) {
+                    Tensor<float> x_tile = crop_spatial_tensor(x_, tx0, ty0, tw, th);
                     EvaluationState tile_state;
                     Evaluation tile_eval(execution_, x_tile, sigma_, step_, tile_state);
-                    const Tensor<float> tile_pred = tile_eval.denoised(*r.predictor);
-                    accumulate_tile(tile_pred, tx0, ty0, tw, th, cached.regions[k]);
+                    accumulate_tile(tile_eval.denoised(branch), tx0, ty0, tw, th, w);
                 } else {
-                    accumulate(denoised(*r.predictor), cached.regions[k]);
+                    accumulate(denoised(branch), w);
                 }
+            };
+
+            std::vector<SimpleTileCfg> batchable_tiles;
+            auto enqueue_or_eval = [&](const Predictor& branch, const std::array<float, 4>& box, float margin, const std::vector<float>& w) {
+                int64_t tx0 = 0, ty0 = 0, tw = width, th = height;
+                if (execution_.resources_->options.batched_cfg && x_.dim() == 4 && x_.shape().back() == 1 &&
+                    compute_tile_crop_window(box, margin, width, height, tx0, ty0, tw, th)) {
+                    SimpleTileCfg cfg_tile;
+                    if (extract_simple_tile_cfg(branch, cfg_tile)) {
+                        cfg_tile.predictor = &branch;
+                        cfg_tile.tx0       = tx0;
+                        cfg_tile.ty0       = ty0;
+                        cfg_tile.tw        = tw;
+                        cfg_tile.th        = th;
+                        cfg_tile.weight    = &w;
+                        batchable_tiles.push_back(cfg_tile);
+                        return;
+                    }
+                }
+                eval_branch(branch, box, margin, w, true);
+            };
+
+            if (cached.base_active)
+                enqueue_or_eval(*node.base, cached.base_box, 0.f, cached.base);
+            for (size_t k = 0; k < node.regions.size(); ++k) {
+                if (cached.region_active[k])
+                    enqueue_or_eval(*node.regions[k].predictor, node.regions[k].box,
+                                    std::max(1e-4f, node.regions[k].feather * 0.5f), cached.regions[k]);
+            }
+
+            // Group equal-sized sub-tile CFG calls into a single batched UNet pass to stream Q8 weights from DRAM once.
+            std::vector<bool> handled(batchable_tiles.size(), false);
+            for (size_t i = 0; i < batchable_tiles.size(); ++i) {
+                if (handled[i])
+                    continue;
+                std::vector<size_t> group{i};
+                const auto& ref = batchable_tiles[i];
+                for (size_t j = i + 1; j < batchable_tiles.size(); ++j) {
+                    if (!handled[j] &&
+                        batchable_tiles[j].tw == ref.tw && batchable_tiles[j].th == ref.th &&
+                        &batchable_tiles[j].pos->dit() == &ref.pos->dit() &&
+                        batchable_tiles[j].pos->resolved_parameterization().compatible_forward(ref.pos->resolved_parameterization()) &&
+                        batchable_tiles[j].pos->circular_x == ref.pos->circular_x &&
+                        batchable_tiles[j].pos->circular_y == ref.pos->circular_y) {
+                        group.push_back(j);
+                    }
+                }
+                if (group.size() >= 2) {
+                    auto& resources = *execution_.resources_;
+                    std::vector<Tensor<float>> x_crops;
+                    std::vector<const Tensor<float>*> cross_ptrs;
+                    std::vector<const Tensor<float>*> vec_ptrs;
+                    x_crops.reserve(group.size());
+                    cross_ptrs.reserve(group.size() * 2);
+                    vec_ptrs.reserve(group.size() * 2);
+                    bool can_batch = true;
+                    for (size_t idx : group) {
+                        const auto& item = batchable_tiles[idx];
+                        resources.prepare_predictor(*item.pos);
+                        resources.prepare_predictor(*item.neg);
+                        for (const auto* m : {item.pos, item.neg}) {
+                            const auto c_it = resources.caches.find(&m->resolved_parameterization());
+                            if (c_it != resources.caches.end() && c_it->second.enabled())
+                                can_batch = false;
+                        }
+                        if (!can_batch)
+                            break;
+                        x_crops.push_back(crop_spatial_tensor(x_, item.tx0, item.ty0, item.tw, item.th));
+                        cross_ptrs.push_back(&item.pos->condition.c_crossattn);
+                        cross_ptrs.push_back(&item.neg->condition.c_crossattn);
+                        if (!item.pos->condition.c_vector.empty()) {
+                            vec_ptrs.push_back(&item.pos->condition.c_vector);
+                            vec_ptrs.push_back(&item.neg->condition.c_vector);
+                        }
+                    }
+                    if (can_batch) {
+                        for (size_t idx : group)
+                            handled[idx] = true;
+                        std::vector<int64_t> batch_shape = x_crops[0].shape();
+                        batch_shape.back()               = static_cast<int64_t>(group.size() * 2);
+                        Tensor<float> x_batch(batch_shape);
+                        auto x_it = x_batch.values().begin();
+                        for (const auto& xt : x_crops) {
+                            x_it = std::copy(xt.values().begin(), xt.values().end(), x_it);
+                            x_it = std::copy(xt.values().begin(), xt.values().end(), x_it);
+                        }
+                        SDCondition cond{concat_condition_list(cross_ptrs, 3), concat_condition_list(vec_ptrs, 2), {}};
+                        auto& dit = ref.pos->dit();
+                        models::CircularAxesScope circular_axes(dit, ref.pos->circular_x, ref.pos->circular_y);
+                        sd::ParallelScope tensor_scope(dit.tensor_executor.get());
+                        auto pred = dit.predict_diffusion(x_batch, ref.pos->resolved_parameterization(), sigma_, cond, {},
+                                                          ref.pos->options, step_);
+                        if (pred.output.empty())
+                            throw std::runtime_error("batched regional diffusion prediction failed");
+                        auto chunks = sd::ops::chunk(pred.output, group.size() * 2, 3);
+                        for (size_t g = 0; g < group.size(); ++g) {
+                            const auto& item   = batchable_tiles[group[g]];
+                            Tensor<float> pos_d = x_crops[g] * pred.skip_scale + chunks[g * 2] * pred.output_scale;
+                            Tensor<float> neg_d = x_crops[g] * pred.skip_scale + chunks[g * 2 + 1] * pred.output_scale;
+                            Tensor<float> gui_d = (item.scale == 1.f) ? std::move(pos_d) : (neg_d + (pos_d - neg_d) * item.scale);
+                            accumulate_tile(gui_d, item.tx0, item.ty0, item.tw, item.th, *item.weight);
+                        }
+                        continue;
+                    }
+                }
+                handled[i] = true;
+                Tensor<float> x_tile = crop_spatial_tensor(x_, ref.tx0, ref.ty0, ref.tw, ref.th);
+                EvaluationState tile_state;
+                Evaluation tile_eval(execution_, x_tile, sigma_, step_, tile_state);
+                accumulate_tile(tile_eval.denoised(*ref.predictor), ref.tx0, ref.ty0, ref.tw, ref.th, *ref.weight);
+            }
+
+            // Variance-preserving high-pass residual restoration across feathered blend overlaps.
+            if (!cached.inv_l2.empty() && width >= 3 && height >= 3) {
+                Tensor<float> sharp(blended);
+                const float* src0 = blended.data();
+                float* dst0       = sharp.data();
+                for (size_t s = 0; s < outer; ++s) {
+                    const float* sp = src0 + s * plane;
+                    float* dp       = dst0 + s * plane;
+                    for (int64_t iy = 1; iy + 1 < height; ++iy) {
+                        const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(width);
+                        for (int64_t ix = 1; ix + 1 < width; ++ix) {
+                            const size_t idx  = row + static_cast<size_t>(ix);
+                            const float boost = cached.inv_l2[idx];
+                            if (boost <= 1.01f)
+                                continue;
+                            const float mean3 = (sp[idx - width - 1] + sp[idx - width] + sp[idx - width + 1] +
+                                                 sp[idx - 1]         + sp[idx]         + sp[idx + 1] +
+                                                 sp[idx + width - 1] + sp[idx + width] + sp[idx + width + 1]) * (1.f / 9.f);
+                            dp[idx]           = mean3 + boost * (sp[idx] - mean3);
+                        }
+                    }
+                }
+                blended = std::move(sharp);
             }
             return {{}, std::move(blended)};
         }
