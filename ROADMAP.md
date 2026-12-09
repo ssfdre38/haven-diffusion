@@ -1,35 +1,38 @@
 # haven-diffusion Clean-Room Roadmap
 
-Sovereign, zero-dependency ISO C++20 diffusion engine by **Barrer Software (`ssfdre38`)**, built completely from scratch (no `ggml`, no `stable-diffusion.cpp`, no `llama.cpp`) alongside [`haven-cpp`](../haven-cpp).
+Sovereign, zero-dependency ISO C++20 diffusion engine by **Barrer Software (`ssfdre38`)**, built completely from scratch (no `ggml`, no `stable-diffusion.cpp`, no `llama.cpp`) as a standalone inference runtime alongside [`haven-cpp`](../haven-cpp) and [`diffusion-forge`](../diffusion-forge).
 
 > **Bridge Rule**: Keep [`../haven-diffusion`](../haven-diffusion) running untouched until Phase 3 passes parity benchmarks so existing bots and WebUI workflows never go down mid-build.
 
 ---
 
-## Phase 0 — Clean-Room Foundation & Zero-Copy I/O *(Scaffolded)*
-- **Repo & Toolchain**: CMake (`>=3.20`) + ISO C++20 (`LLVM-MinGW clang++` / `MSVC` / `g++`), AVX2/FMA/F16C, OpenMP, `ctest`.
-- **Tensor Substrate**: `haven_diff::TensorView` / `TensorBuffer` with `F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `IQ4_XS` dtype metadata and strided views.
-- **Zero-Copy Mapped Weights**: Native Win32 `CreateFileMappingW` / POSIX `mmap` loader (`MappedFile`) + clean-room `Safetensors` JSON-header parser + binary `GGUF v3` parser.
-- **Core Math & Schedulers**: AVX2/FMA-ready `matmul_f32`, `im2col` + `conv2d_f32`, fused `group_norm_silu_f32`, `softmax_f32`, deterministic Gaussian latent generator, and `Euler` / `LCM` / `RectifiedFlow` schedulers.
+## Phase 0 — Clean-Room Foundation & Zero-Copy I/O *(Completed & Hardened)*
+- **Repo & Toolchain**: Standalone `.git` repo, CMake (`>=3.20`) + ISO C++20 (`LLVM-MinGW clang++` / `MSVC` / `g++`), AVX2/FMA/F16C, OpenMP, `ctest`.
+- **Tensor Substrate & ScratchArena**: `haven_diff::TensorView` / `TensorBuffer` with full dtype coverage (`F32`, `F16`, `BF16`, `F8_E4M3`, `F8_E5M2`, `Q4_0`–`Q8_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`), 0-D scalars, per-row quantized byte accounting, and 64-byte aligned zero-malloc `ScratchArena`.
+- **Zero-Copy Mapped Weights**: Native Win32 `CreateFileMappingW` / POSIX `mmap` loader (`MappedFile`) + clean-room `Safetensors` JSON-header parser + binary `GGUF v2/v3` parser + multi-family detector (`DiffusionForge/DiT`, `Flux/DiT`, `SDXL`, `SD1.5`, `VAE/TAESD`, `TextEncoder`).
+- **Samplers & Pipeline**: Deterministic Gaussian RNG, CFG (`cfg_scale` + `negative_prompt`), k-diffusion `c_in` scaling, `PredictionType` (`Epsilon`, `VPrediction`, `FlowVelocity`), and zero-alloc `Euler`, `EulerAncestral`, `DPM++ 2M Karras`, `LCM`, and `RectifiedFlow` schedulers.
 
-## Phase 1 — High-Throughput Compute Kernels & Quantization
-- **Winograd & Blocked Conv2d**: 3x3 Winograd / 8-wide AVX2 FMA micro-kernels for `F16`/`BF16` -> `F32` UNet & VAE convolutions without generic graph interpreter overhead.
-- **Tiled Flash Self/Cross-Attention**: Online softmax FlashAttention kernel avoiding $O(N^2)$ attention score materialization on `1024x1024` SDXL / Flux latents.
-- **Native Quantized Dequant-GEMM**: Direct fused `IQ4_XS` / `Q4_K` / `Q8_0` dot-product kernels (following `haven-cpp` numeric parity discipline) + optional OpenBLAS / CUDA / Cloud TPU PJRT `libtpu.so` StableHLO backend (`HAVEN_ENABLE_TPU`).
+## Phase 1 — High-Throughput Compute Kernels & Quantization *(CPU AVX2 Core Implemented)*
+- **Register-Blocked GEMM & Mixed Precision**: 6x16 & 3x4 AVX2/FMA register-tiled `matmul_f32` + zero-copy `F16`, `BF16`, and `F8_E4M3` weight GEMM (`matmul_f32_f16`, `matmul_f32_bf16`, `matmul_f32_f8_e4m3`).
+- **Winograd & Spatial-Tiled Conv2D**: 1x1 zero-im2col fast path, `ScratchArena`-backed L2-tiled `im2col`, and **Winograd `F(2x2, 3x3)`** fast convolution (2.25x fewer multiplies for 3x3 UNet/VAE layers).
+- **Tiled Online FlashAttention-2**: Online softmax `flash_attention_f32` supporting self-attention, cross-attention, GQA, causal masks, and spatial additive masks without $O(N^2)$ score materialization on `1024x1024` latents.
+- **Diffusion/DiT Ops**: OpenMP + AVX2 `group_norm_f32` (fused SiLU), `layer_norm_f32`, `rms_norm_f32`, `gelu_inplace_f32`, `geglu_f32`, `upsample_nearest2x_nchw_f32`, and 2D axial `apply_rope_2d_f32`.
+- **Native Quantized Dequant-GEMM & Backend Boundary**: Clean-room fused AVX2+FMA kernels (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` with `PSHUFB` codebook lookup) + unified `linear_f32` dispatcher + pluggable `IDiffBackend` boundary ready for future CUDA and Cloud TPU PJRT `libtpu.so` StableHLO backends (`HAVEN_ENABLE_TPU`).
 
 ## Phase 2 — Tokenizers & Conditioning Encoders
 - **CLIP BPE Tokenizer + Transformer**: Pure C++ CLIP-ViT-L/14 and OpenCLIP-ViT-bigG/14 encoders (`hidden_states`, `pooled_output`, weight/emphasis `(token:1.2)` parsing).
 - **T5-XXL SentencePiece + Embedder**: Clean SentencePiece encoder for Flux/SD3 flow models with optional quantized/mmap storage so embeddings stay fast on 6-core workstation CPUs.
-- **Clean CFG + Aspect Discipline**: Proper guidance scaling (`cfg`, negative embedding normalization, and native-bucket constraints so SDXL/Flux never stretch into multi-limb artifacts).
+- **Clean CFG + Aspect Discipline**: Proper guidance scaling (`cfg`, negative embedding normalization, and native-bucket AutoCap constraints so SDXL/Flux never stretch into multi-limb artifacts).
 
 ## Phase 3 — First-Class Diffusion Architectures & Samplers
+- **DiffusionForge Native DiT + VAE (Target 0 — Sovereign Loop)**: Native loader and inference runner for `DiffusionForge`'s from-scratch `VAE -> DiT` GGUF models, proving full end-to-end Barrer Software train-to-infer parity.
 - **SDXL Engine (Primary Target 1)**: Full UNet (`down_blocks`, `mid_block`, `up_blocks`, timestep/add_embeds, cross-attention) + AutoencoderKL (tiled GroupNorm VAE decoder + TAESD fast latent preview).
 - **Flux / Rectified Flow DiT (Primary Target 2)**: Dual-stream & single-stream MMDiT blocks with 2D axial RoPE and flow-matching ODE solver (`Euler`, `Heun`).
-- **Samplers & Pipelines**: `Euler`, `Euler_a`, `DPM++ 2M Karras`, `LCM`, `RectifiedFlow`, `txt2img`, `img2img`, inpainting mask blend, and live non-destructive **LoRA delta merging**.
-- **Native Haven Capabilities**: Built-in `RegionalPredictor` (`spatial_blend` sub-tile isolation with no concept bleed) and C++ tiled ESRGAN (`x2`/`x4`) upscaler + de-halo post-filter.
-- **Golden Parity Harness**: Automated PSNR/SSIM & per-layer cosine checks (`>= 0.995`) against reference Python/Diffusers outputs before promoting models.
+- **Pipelines & LoRA**: `txt2img`, `img2img`, inpainting mask blend, and live non-destructive **LoRA delta merging**.
+- **Native Haven Capabilities**: Built-in `RegionalPredictor` (disjoint spatial sub-tile isolation + proportional global polish), native **HAVENMEM v2 / Visual HMB** (136B header / 84B record / 128-dim vector compatible with `haven-cpp` & Ash), and C++ tiled ESRGAN (`x2`/`x4`) upscaler + de-halo post-filter.
+- **Golden Parity Harness**: Automated PSNR/SSIM & per-layer cosine checks (`>= 0.995`) against reference Python/Diffusers & DiffusionForge outputs before promoting models.
 
 ## Phase 4 — Sovereign Server, Haven NB API & Native WebUI
-- **`haven-diff-server`**: Clean HTTP server exposing `/v1/images/generations`, `/v1/nb/plan`, `/v1/nb/generate`, `/api/upscale`, `/api/telemetry`, SSE job progress, and gallery management.
+- **`haven-diff-server`**: Standalone HTTP server exposing `/v1/images/generations`, `/v1/nb/plan`, `/v1/nb/generate`, `/v1/haven/prewarm`, `/api/upscale`, `/api/telemetry`, SSE job progress, and gallery management.
 - **Embedded Haven Diffusion Studio WebUI**: Branded **haven-diffusion** single-file Vue frontend (`Concept B` obsidian + ember spark mark) compiled straight into C++ with zero `stable-diffusion.cpp` or `sdcpp` UI baggage.
 - **Desktop Cutover**: Once SDXL + Flux generate faster with cleaner output than upstream `sd-server`, update `Start_Web_UI.bat` and point Discord `[IMAGE_SD]` directly at `haven-diff-server`.

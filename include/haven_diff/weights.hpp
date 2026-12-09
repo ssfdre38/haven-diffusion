@@ -3,6 +3,7 @@
 #include "haven_diff/tensor.hpp"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,6 +51,7 @@ struct WeightTensorEntry {
     DType dtype = DType::Unknown;
     uint32_t raw_type_id = 0;
     std::vector<int64_t> shape;
+    bool is_scalar = false;
     size_t file_offset = 0;
     size_t byte_length = 0;
 };
@@ -67,6 +69,7 @@ public:
     const std::vector<WeightTensorEntry>& entries() const noexcept { return entries_; }
 
     std::optional<TensorView> find_tensor(const std::string& name) const noexcept;
+    std::map<DType, size_t> dtype_counts() const;
 
 private:
     static bool parse_safetensors(WeightArchive& archive, std::string& error);

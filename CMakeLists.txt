@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(haven_diffusion VERSION 0.1.0 LANGUAGES CXX)
+project(haven_diffusion VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,9 +30,12 @@ if(HAVEN_DIFF_ENABLE_OPENMP)
 endif()
 
 add_library(haven_diff_core STATIC
+    src/arena.cpp
     src/tensor.cpp
     src/weights.cpp
     src/compute.cpp
+    src/quant.cpp
+    src/backend.cpp
     src/scheduler.cpp
     src/pipeline.cpp
 )

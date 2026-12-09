@@ -135,19 +135,41 @@ DType parse_safetensors_dtype(const std::string& s) {
     if (s == "F32") return DType::F32;
     if (s == "F16") return DType::F16;
     if (s == "BF16") return DType::BF16;
+    if (s == "F64") return DType::F64;
+    if (s == "F8_E4M3") return DType::F8_E4M3;
+    if (s == "F8_E5M2") return DType::F8_E5M2;
     if (s == "I8") return DType::I8;
     if (s == "U8") return DType::U8;
+    if (s == "I16") return DType::I16;
+    if (s == "I32") return DType::I32;
+    if (s == "I64") return DType::I64;
+    if (s == "BOOL") return DType::Bool;
     return DType::Unknown;
 }
 
 DType map_gguf_dtype(uint32_t id) {
-    // GGUF standard type IDs
+    // Public GGUF v2/v3 tensor type enum IDs
     switch (id) {
         case 0: return DType::F32;
         case 1: return DType::F16;
+        case 2: return DType::Q4_0;
+        case 3: return DType::Q4_1;
+        case 6: return DType::Q5_0;
+        case 7: return DType::Q5_1;
         case 8: return DType::Q8_0;
+        case 9: return DType::Q8_1;
+        case 10: return DType::Q2_K;
+        case 11: return DType::Q3_K;
         case 12: return DType::Q4_K;
+        case 13: return DType::Q5_K;
+        case 14: return DType::Q6_K;
+        case 20: return DType::IQ4_NL;
         case 23: return DType::IQ4_XS;
+        case 24: return DType::I8;
+        case 25: return DType::I16;
+        case 26: return DType::I32;
+        case 27: return DType::I64;
+        case 28: return DType::F64;
         case 30: return DType::BF16;
         default: return DType::Unknown;
     }
@@ -217,7 +239,9 @@ struct JsonScanner {
         if (pos >= len || !std::isdigit(static_cast<unsigned char>(data[pos]))) return false;
         uint64_t v = 0;
         while (pos < len && std::isdigit(static_cast<unsigned char>(data[pos]))) {
-            v = v * 10 + static_cast<uint64_t>(data[pos] - '0');
+            const uint64_t digit = static_cast<uint64_t>(data[pos] - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) return false;
+            v = v * 10ULL + digit;
             ++pos;
         }
         out = v;
@@ -251,11 +275,12 @@ struct JsonScanner {
                 if (!consume(',')) return false;
             }
         }
+        const size_t start = pos;
         while (pos < len && !std::isspace(static_cast<unsigned char>(data[pos])) &&
                data[pos] != ',' && data[pos] != '}' && data[pos] != ']') {
             ++pos;
         }
-        return true;
+        return pos > start;
     }
 };
 
@@ -265,7 +290,7 @@ struct BinReader {
     size_t pos = 0;
 
     bool read_raw(void* dst, size_t n) {
-        if (pos + n > len) return false;
+        if (n > len || pos > len - n) return false;
         std::memcpy(dst, ptr + pos, n);
         pos += n;
         return true;
@@ -278,7 +303,10 @@ struct BinReader {
 
     bool read_string(std::string& out) {
         uint64_t slen = 0;
-        if (!read_val(slen) || slen > (64ULL * 1024ULL * 1024ULL) || pos + slen > len) return false;
+        if (!read_val(slen) || slen > (64ULL * 1024ULL * 1024ULL) ||
+            static_cast<size_t>(slen) > len - pos) {
+            return false;
+        }
         out.assign(reinterpret_cast<const char*>(ptr + pos), static_cast<size_t>(slen));
         pos += static_cast<size_t>(slen);
         return true;
@@ -345,7 +373,8 @@ bool WeightArchive::parse_safetensors(WeightArchive& archive, std::string& error
 
     uint64_t header_len = 0;
     std::memcpy(&header_len, raw, sizeof(uint64_t));
-    if (header_len == 0 || header_len > 512ULL * 1024ULL * 1024ULL || 8ULL + header_len > total_size) {
+    if (header_len == 0 || header_len > 512ULL * 1024ULL * 1024ULL ||
+        header_len > total_size - 8ULL) {
         error = "Invalid Safetensors header length";
         return false;
     }
@@ -374,16 +403,26 @@ bool WeightArchive::parse_safetensors(WeightArchive& archive, std::string& error
             if (!js.consume('}')) {
                 while (true) {
                     std::string mk, mv;
-                    if (!js.parse_string(mk) || !js.consume(':')) return false;
+                    if (!js.parse_string(mk) || !js.consume(':')) {
+                        error = "Malformed __metadata__ key/colon";
+                        return false;
+                    }
                     char next = 0;
                     if (js.peek(next) && next == '"') {
-                        if (!js.parse_string(mv)) return false;
+                        if (!js.parse_string(mv)) {
+                            error = "Malformed __metadata__ string value for " + mk;
+                            return false;
+                        }
                         archive.metadata_[mk] = mv;
                     } else if (!js.skip_value()) {
+                        error = "Malformed __metadata__ value for " + mk;
                         return false;
                     }
                     if (js.consume('}')) break;
-                    if (!js.consume(',')) return false;
+                    if (!js.consume(',')) {
+                        error = "Expected ',' in __metadata__ object";
+                        return false;
+                    }
                 }
             }
         } else {
@@ -395,24 +434,41 @@ bool WeightArchive::parse_safetensors(WeightArchive& archive, std::string& error
             entry.name = key;
             uint64_t start_off = 0, end_off = 0;
             bool has_offsets = false;
+            bool has_shape = false;
 
             if (!js.consume('}')) {
                 while (true) {
                     std::string field;
-                    if (!js.parse_string(field) || !js.consume(':')) return false;
+                    if (!js.parse_string(field) || !js.consume(':')) {
+                        error = "Malformed tensor field in " + key;
+                        return false;
+                    }
                     if (field == "dtype") {
                         std::string ds;
-                        if (!js.parse_string(ds)) return false;
+                        if (!js.parse_string(ds)) {
+                            error = "Invalid dtype string for " + key;
+                            return false;
+                        }
                         entry.dtype = parse_safetensors_dtype(ds);
                     } else if (field == "shape") {
-                        if (!js.consume('[')) return false;
+                        if (!js.consume('[')) {
+                            error = "Expected '[' for shape in " + key;
+                            return false;
+                        }
+                        has_shape = true;
                         if (!js.consume(']')) {
                             while (true) {
                                 uint64_t dim = 0;
-                                if (!js.parse_u64(dim)) return false;
+                                if (!js.parse_u64(dim)) {
+                                    error = "Invalid shape dimension for " + key;
+                                    return false;
+                                }
                                 entry.shape.push_back(static_cast<int64_t>(dim));
                                 if (js.consume(']')) break;
-                                if (!js.consume(',')) return false;
+                                if (!js.consume(',')) {
+                                    error = "Expected ',' in shape array for " + key;
+                                    return false;
+                                }
                             }
                         }
                     } else if (field == "data_offsets") {
@@ -423,19 +479,27 @@ bool WeightArchive::parse_safetensors(WeightArchive& archive, std::string& error
                         }
                         has_offsets = true;
                     } else {
-                        if (!js.skip_value()) return false;
+                        if (!js.skip_value()) {
+                            error = "Failed to skip unknown field '" + field + "' in " + key;
+                            return false;
+                        }
                     }
                     if (js.consume('}')) break;
-                    if (!js.consume(',')) return false;
+                    if (!js.consume(',')) {
+                        error = "Expected ',' in tensor descriptor for " + key;
+                        return false;
+                    }
                 }
             }
 
-            if (!has_offsets || end_off < start_off || data_base + end_off > total_size) {
+            if (!has_offsets || end_off < start_off ||
+                end_off > static_cast<uint64_t>(total_size - data_base)) {
                 error = "Out-of-bounds tensor offsets for " + key;
                 return false;
             }
             entry.file_offset = static_cast<size_t>(data_base + start_off);
             entry.byte_length = static_cast<size_t>(end_off - start_off);
+            entry.is_scalar = (has_shape && entry.shape.empty() && entry.byte_length > 0);
 
             archive.index_by_name_[entry.name] = archive.entries_.size();
             archive.entries_.push_back(std::move(entry));
@@ -505,20 +569,21 @@ bool WeightArchive::parse_gguf(WeightArchive& archive, std::string& error) {
         pt.entry.shape.resize(n_dims);
         for (uint32_t d = 0; d < n_dims; ++d) {
             uint64_t dim = 0;
-            if (!br.read_val(dim)) return false;
+            if (!br.read_val(dim)) {
+                error = "Truncated GGUF tensor shape for " + pt.entry.name;
+                return false;
+            }
             pt.entry.shape[n_dims - 1 - d] = static_cast<int64_t>(dim); // GGUF stores innermost-first
         }
         uint32_t raw_type = 0;
         if (!br.read_val(raw_type) || !br.read_val(pt.rel_offset)) {
-            error = "Truncated GGUF tensor metadata";
+            error = "Truncated GGUF tensor metadata for " + pt.entry.name;
             return false;
         }
         pt.entry.raw_type_id = raw_type;
         pt.entry.dtype = map_gguf_dtype(raw_type);
-
-        size_t numel = 1;
-        for (int64_t d : pt.entry.shape) numel *= static_cast<size_t>(d > 0 ? d : 1);
-        pt.entry.byte_length = pt.entry.shape.empty() ? 0 : dtype_storage_bytes(pt.entry.dtype, numel);
+        pt.entry.is_scalar = (n_dims == 0);
+        pt.entry.byte_length = dtype_tensor_bytes(pt.entry.dtype, pt.entry.shape, pt.entry.is_scalar);
         pending.push_back(std::move(pt));
     }
 
@@ -528,13 +593,14 @@ bool WeightArchive::parse_gguf(WeightArchive& archive, std::string& error) {
         return false;
     }
 
+    const uint64_t remaining = static_cast<uint64_t>(archive.mapped_->size() - data_base);
     for (auto& pt : pending) {
-        const uint64_t abs_off = static_cast<uint64_t>(data_base) + pt.rel_offset;
-        if (abs_off + pt.entry.byte_length > archive.mapped_->size()) {
+        if (pt.rel_offset > remaining ||
+            static_cast<uint64_t>(pt.entry.byte_length) > remaining - pt.rel_offset) {
             error = "GGUF tensor exceeds file size: " + pt.entry.name;
             return false;
         }
-        pt.entry.file_offset = static_cast<size_t>(abs_off);
+        pt.entry.file_offset = static_cast<size_t>(static_cast<uint64_t>(data_base) + pt.rel_offset);
         archive.index_by_name_[pt.entry.name] = archive.entries_.size();
         archive.entries_.push_back(std::move(pt.entry));
     }
@@ -550,9 +616,17 @@ std::optional<TensorView> WeightArchive::find_tensor(const std::string& name) co
         mapped_->data() + entry.file_offset,
         entry.byte_length,
         entry.dtype,
-        TensorShape::make_contiguous(entry.shape),
+        entry.is_scalar ? TensorShape::make_scalar() : TensorShape::make_contiguous(entry.shape),
         entry.name
     };
+}
+
+std::map<DType, size_t> WeightArchive::dtype_counts() const {
+    std::map<DType, size_t> counts;
+    for (const auto& e : entries_) {
+        counts[e.dtype]++;
+    }
+    return counts;
 }
 
 } // namespace haven_diff

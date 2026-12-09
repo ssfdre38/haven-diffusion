@@ -1,15 +1,20 @@
+#include "haven_diff/arena.hpp"
+#include "haven_diff/backend.hpp"
 #include "haven_diff/compute.hpp"
 #include "haven_diff/pipeline.hpp"
+#include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
 #include "haven_diff/tensor.hpp"
 #include "haven_diff/weights.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,6 +27,16 @@ void check(bool cond, const char* msg) {
 
 bool near(float a, float b, float tol = 1e-4f) {
     return std::fabs(a - b) <= tol;
+}
+
+float cosine_sim(const float* a, const float* b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return static_cast<float>(dot / (std::sqrt(na * nb) + 1e-12));
 }
 
 void write_bytes_u64(std::vector<uint8_t>& buf, uint64_t v) {
@@ -41,153 +56,584 @@ void write_gguf_string(std::vector<uint8_t>& buf, const std::string& s) {
     buf.insert(buf.end(), s.begin(), s.end());
 }
 
-void test_tensor_and_dtype() {
+void reference_conv2d_nchw(const float* in, const float* w, const float* bias, float* out,
+                           int c_in, int h_in, int w_in, int c_out, int k_h, int k_w, int stride, int pad) {
+    const int h_out = (h_in + 2 * pad - k_h) / stride + 1;
+    const int w_out = (w_in + 2 * pad - k_w) / stride + 1;
+    for (int oc = 0; oc < c_out; ++oc) {
+        const float b = bias ? bias[oc] : 0.0f;
+        for (int oh = 0; oh < h_out; ++oh) {
+            for (int ow = 0; ow < w_out; ++ow) {
+                double acc = b;
+                for (int ic = 0; ic < c_in; ++ic) {
+                    for (int kh = 0; kh < k_h; ++kh) {
+                        const int ih = oh * stride - pad + kh;
+                        if (ih < 0 || ih >= h_in) continue;
+                        for (int kw = 0; kw < k_w; ++kw) {
+                            const int iw = ow * stride - pad + kw;
+                            if (iw < 0 || iw >= w_in) continue;
+                            const float iv = in[(static_cast<size_t>(ic) * h_in + ih) * w_in + iw];
+                            const float wv = w[((static_cast<size_t>(oc) * c_in + ic) * k_h + kh) * k_w + kw];
+                            acc += static_cast<double>(iv) * wv;
+                        }
+                    }
+                }
+                out[(static_cast<size_t>(oc) * h_out + oh) * w_out + ow] = static_cast<float>(acc);
+            }
+        }
+    }
+}
+
+void reference_attention(const float* Q, const float* K, const float* V, float* O,
+                         int num_heads, int num_kv_heads, int seq_q, int seq_kv, int head_dim,
+                         float scale, bool causal, const float* mask) {
+    const int ratio = num_heads / num_kv_heads;
+    const float sc = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    std::vector<double> scores(static_cast<size_t>(seq_kv));
+    for (int h = 0; h < num_heads; ++h) {
+        const int kh = h / ratio;
+        for (int qi = 0; qi < seq_q; ++qi) {
+            const float* q = Q + (static_cast<size_t>(h) * seq_q + qi) * head_dim;
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int kj = 0; kj < seq_kv; ++kj) {
+                if (causal && kj > qi) {
+                    scores[static_cast<size_t>(kj)] = -std::numeric_limits<double>::infinity();
+                    continue;
+                }
+                const float* k = K + (static_cast<size_t>(kh) * seq_kv + kj) * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += static_cast<double>(q[d]) * k[d];
+                double s = dot * sc + (mask ? static_cast<double>(mask[static_cast<size_t>(qi) * seq_kv + kj]) : 0.0);
+                scores[static_cast<size_t>(kj)] = s;
+                if (s > mx) mx = s;
+            }
+            double sum = 0.0;
+            for (int kj = 0; kj < seq_kv; ++kj) {
+                scores[static_cast<size_t>(kj)] = std::isfinite(scores[static_cast<size_t>(kj)])
+                    ? std::exp(scores[static_cast<size_t>(kj)] - mx)
+                    : 0.0;
+                sum += scores[static_cast<size_t>(kj)];
+            }
+            float* o = O + (static_cast<size_t>(h) * seq_q + qi) * head_dim;
+            for (int d = 0; d < head_dim; ++d) {
+                double acc = 0.0;
+                for (int kj = 0; kj < seq_kv; ++kj) {
+                    const float* v = V + (static_cast<size_t>(kh) * seq_kv + kj) * head_dim;
+                    acc += (scores[static_cast<size_t>(kj)] / sum) * v[d];
+                }
+                o[d] = static_cast<float>(acc);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Tensor, DType & ScratchArena
+// ============================================================================
+void test_tensor_and_arena() {
     haven_diff::TensorBuffer buf(haven_diff::DType::F32, {2, 3, 4});
     check(reinterpret_cast<uintptr_t>(buf.raw_data()) % 64 == 0, "TensorBuffer must be 64-byte aligned");
     check(buf.shape().numel() == 24, "Unexpected element count");
     check(buf.byte_size() == 96, "Unexpected F32 byte size");
+
+    check(haven_diff::dtype_storage_bytes(haven_diff::DType::Q4_0, 32) == 18, "Q4_0 block size mismatch");
+    check(haven_diff::dtype_storage_bytes(haven_diff::DType::Q8_0, 32) == 34, "Q8_0 block size mismatch");
+    check(haven_diff::dtype_storage_bytes(haven_diff::DType::Q4_K, 256) == 144, "Q4_K block size mismatch");
+    check(haven_diff::dtype_storage_bytes(haven_diff::DType::Q6_K, 256) == 210, "Q6_K block size mismatch");
+    check(haven_diff::dtype_storage_bytes(haven_diff::DType::IQ4_NL, 32) == 18, "IQ4_NL block size mismatch");
     check(haven_diff::dtype_storage_bytes(haven_diff::DType::IQ4_XS, 256) == 136, "IQ4_XS block size mismatch");
+    check(haven_diff::dtype_tensor_bytes(haven_diff::DType::Q8_0, {4, 32}) == 4 * 34, "Per-row Q8_0 tensor bytes mismatch");
+
+    auto scalar_shape = haven_diff::TensorShape::make_scalar();
+    check(scalar_shape.numel() == 1 && scalar_shape.dims.empty(), "Scalar TensorShape numel must be 1");
 
     buf.f32_data()[5] = 3.25f;
     auto v = buf.view("latent");
     check(v.valid() && near(v.as<float>()[5], 3.25f), "TensorView read failed");
+
+    // ScratchArena alignment, scoping, growth without invalidation, and consolidation
+    haven_diff::ScratchArena arena(1024);
+    float* p1 = arena.allocate<float>(100);
+    check(p1 != nullptr && (reinterpret_cast<uintptr_t>(p1) % 64 == 0), "Arena ptr must be 64-byte aligned");
+    p1[0] = 7.5f;
+    {
+        haven_diff::ScopedScratch scope(arena);
+        float* big = arena.allocate<float>(512 * 1024); // triggers second slab
+        check(big != nullptr, "Arena growth allocation failed");
+        big[0] = 9.0f;
+        check(near(p1[0], 7.5f), "Arena growth must not invalidate earlier pointers");
+    }
+    check(arena.used_bytes() < 4096, "ScopedScratch rewind failed");
+    arena.reset(true);
+    check(arena.slab_count() == 1 && arena.used_bytes() == 0, "Arena consolidation failed");
 }
 
-void test_compute_kernels() {
-    // 1. F16 & BF16 batch conversions (exercises SIMD paths when AVX2/F16C enabled)
-    std::vector<float> src = {-2.5f, -0.25f, 0.0f, 0.5f, 1.0f, 3.125f, 12.0f, -7.5f, 0.125f, 42.0f};
+// ============================================================================
+// 2. Precision Conversions & F16 Odd-Exponent Carry Regression
+// ============================================================================
+void test_precision_conversions() {
+    // Regression: f32_to_f16 carry on odd exponents (1.9999f must round to 2.0f, NOT 1.0f!)
+    check(near(haven_diff::compute::f16_to_f32(haven_diff::compute::f32_to_f16(1.9999f)), 2.0f, 1e-4f),
+          "f32_to_f16 odd-exponent carry bug (1.9999f)");
+    check(near(haven_diff::compute::f16_to_f32(haven_diff::compute::f32_to_f16(0.9999f)), 1.0f, 1e-4f),
+          "f32_to_f16 even-exponent carry bug (0.9999f)");
+    check(near(haven_diff::compute::f16_to_f32(haven_diff::compute::f32_to_f16(3.9999f)), 4.0f, 1e-4f),
+          "f32_to_f16 carry bug (3.9999f)");
+    check(std::isinf(haven_diff::compute::f16_to_f32(haven_diff::compute::f32_to_f16(65536.0f))),
+          "f32_to_f16 overflow must produce Inf");
+
+    std::vector<float> src = {-2.5f, -0.25f, 0.0f, 0.5f, 1.0f, 1.9999f, 3.125f, 12.0f, -7.5f, 0.125f, 42.0f};
     std::vector<uint16_t> h16(src.size()), b16(src.size());
+    std::vector<uint8_t> f8(src.size());
     for (size_t i = 0; i < src.size(); ++i) {
         h16[i] = haven_diff::compute::f32_to_f16(src[i]);
         b16[i] = haven_diff::compute::f32_to_bf16(src[i]);
+        f8[i] = haven_diff::compute::f32_to_f8_e4m3(src[i]);
     }
-    std::vector<float> dec16(src.size()), decbf(src.size());
+    std::vector<float> dec16(src.size()), decbf(src.size()), decf8(src.size());
     haven_diff::compute::convert_f16_to_f32(h16.data(), dec16.data(), src.size());
     haven_diff::compute::convert_bf16_to_f32(b16.data(), decbf.data(), src.size());
+    haven_diff::compute::convert_f8_e4m3_to_f32(f8.data(), decf8.data(), src.size());
     for (size_t i = 0; i < src.size(); ++i) {
         check(near(dec16[i], src[i], 1e-2f), "F16 round-trip mismatch");
         check(near(decbf[i], src[i], 5e-2f), "BF16 round-trip mismatch");
+        check(near(decf8[i], src[i], std::max(0.2f, std::fabs(src[i]) * 0.15f)), "FP8 E4M3 round-trip mismatch");
     }
-
-    // 2. Matmul non-8-multiple K=11 to exercise AVX2 + scalar tail
-    constexpr size_t M = 3, K = 11, N = 5;
-    std::vector<float> A(M * K), Bt(N * K), Bn(K * N), C1(M * N), C2(M * N);
-    for (size_t i = 0; i < A.size(); ++i) A[i] = static_cast<float>((i % 7) - 3) * 0.25f;
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t k = 0; k < K; ++k) {
-            const float val = static_cast<float>((n + k) % 5) * 0.5f - 1.0f;
-            Bt[n * K + k] = val;
-            Bn[k * N + n] = val;
-        }
-    }
-    haven_diff::compute::matmul_f32(A.data(), Bt.data(), C1.data(), M, N, K, true);
-    haven_diff::compute::matmul_f32(A.data(), Bn.data(), C2.data(), M, N, K, false);
-    for (size_t m = 0; m < M; ++m) {
-        for (size_t n = 0; n < N; ++n) {
-            float ref = 0.0f;
-            for (size_t k = 0; k < K; ++k) ref += A[m * K + k] * Bt[n * K + k];
-            check(near(C1[m * N + n], ref, 1e-4f), "matmul B_transposed mismatch");
-            check(near(C2[m * N + n], ref, 1e-4f), "matmul non-transposed mismatch");
-        }
-    }
-
-    // 3. Conv2D 1x3x3 -> 1x3x3 padding=1 all-ones box kernel + bias
-    std::vector<float> img(9, 1.0f);
-    std::vector<float> kern(9, 1.0f);
-    float bias = 0.5f;
-    std::vector<float> conv_out(9, 0.0f);
-    haven_diff::compute::conv2d_nchw_f32(img.data(), kern.data(), &bias, conv_out.data(), 1, 3, 3, 1, 3, 3, 1, 1);
-    check(near(conv_out[0], 4.5f), "Conv2D corner mismatch");
-    check(near(conv_out[1], 6.5f), "Conv2D edge mismatch");
-    check(near(conv_out[4], 9.5f), "Conv2D center mismatch");
-
-    // 4. GroupNorm [C=2, H=1, W=2], 1 group -> exact mean 0, std 1 before affine
-    std::vector<float> gn = {1.0f, 3.0f, 5.0f, 7.0f};
-    haven_diff::compute::group_norm_f32(gn.data(), nullptr, nullptr, 2, 1, 2, 1, 1e-6f, false);
-    float mean = 0.0f;
-    for (float v : gn) mean += v;
-    mean /= 4.0f;
-    check(near(mean, 0.0f, 1e-4f), "GroupNorm zero-mean invariant failed");
+    // OCP FP8 E4M3FN max finite value is 448.0f (0x7E)
+    check(near(haven_diff::compute::f8_e4m3_to_f32(0x7Eu), 448.0f, 1e-4f), "FP8 E4M3FN max finite mismatch");
+    check(std::isnan(haven_diff::compute::f8_e4m3_to_f32(0x7Fu)), "FP8 E4M3FN 0x7F must be NaN");
 }
 
-void test_safetensors_mmap() {
-    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_model.safetensors";
+// ============================================================================
+// 3. Blocked AVX2 GEMM & Mixed Precision (F16 / BF16 / FP8)
+// ============================================================================
+void test_blocked_gemm_and_mixed_precision() {
+    haven_diff::DeterministicRng rng(777);
+    // Odd prime-ish sizes to stress every micro-kernel + scalar/vector tail loop
+    constexpr size_t M = 53, N = 71, K = 67;
+    std::vector<float> A(M * K), Bt(N * K), Bn(K * N), C_bt(M * N), C_nn(M * N);
+    rng.fill_normal_f32(A.data(), A.size());
+    rng.fill_normal_f32(Bt.data(), Bt.size());
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t k = 0; k < K; ++k) {
+            Bn[k * N + n] = Bt[n * K + k];
+        }
+    }
+
+    haven_diff::compute::matmul_f32(A.data(), Bt.data(), C_bt.data(), M, N, K, true);
+    haven_diff::compute::matmul_f32(A.data(), Bn.data(), C_nn.data(), M, N, K, false);
+
+    for (size_t m = 0; m < M; ++m) {
+        for (size_t n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (size_t k = 0; k < K; ++k) ref += static_cast<double>(A[m * K + k]) * Bt[n * K + k];
+            check(near(C_bt[m * N + n], static_cast<float>(ref), 2e-4f), "Blocked matmul B_transposed mismatch");
+            check(near(C_nn[m * N + n], static_cast<float>(ref), 2e-4f), "Blocked matmul non-transposed mismatch");
+        }
+    }
+
+    // F16 / BF16 / FP8 fused GEMM parity vs dequantized matmul
+    std::vector<uint16_t> Bf16(N * K), Bbf16(N * K);
+    std::vector<uint8_t> Bf8(N * K);
+    std::vector<float> Bf16_dec(N * K), Bbf16_dec(N * K), Bf8_dec(N * K);
+    for (size_t i = 0; i < N * K; ++i) {
+        Bf16[i] = haven_diff::compute::f32_to_f16(Bt[i]);
+        Bbf16[i] = haven_diff::compute::f32_to_bf16(Bt[i]);
+        Bf8[i] = haven_diff::compute::f32_to_f8_e4m3(Bt[i]);
+    }
+    haven_diff::compute::convert_f16_to_f32(Bf16.data(), Bf16_dec.data(), N * K);
+    haven_diff::compute::convert_bf16_to_f32(Bbf16.data(), Bbf16_dec.data(), N * K);
+    haven_diff::compute::convert_f8_e4m3_to_f32(Bf8.data(), Bf8_dec.data(), N * K);
+
+    std::vector<float> C_f16(M * N), Ref_f16(M * N);
+    std::vector<float> C_bf16(M * N), Ref_bf16(M * N);
+    std::vector<float> C_f8(M * N), Ref_f8(M * N);
+
+    haven_diff::compute::matmul_f32_f16(A.data(), Bf16.data(), C_f16.data(), M, N, K);
+    haven_diff::compute::matmul_f32(A.data(), Bf16_dec.data(), Ref_f16.data(), M, N, K, true);
+    haven_diff::compute::matmul_f32_bf16(A.data(), Bbf16.data(), C_bf16.data(), M, N, K);
+    haven_diff::compute::matmul_f32(A.data(), Bbf16_dec.data(), Ref_bf16.data(), M, N, K, true);
+    haven_diff::compute::matmul_f32_f8_e4m3(A.data(), Bf8.data(), C_f8.data(), M, N, K);
+    haven_diff::compute::matmul_f32(A.data(), Bf8_dec.data(), Ref_f8.data(), M, N, K, true);
+
+    for (size_t i = 0; i < M * N; ++i) {
+        check(near(C_f16[i], Ref_f16[i], 2e-4f), "matmul_f32_f16 parity mismatch");
+        check(near(C_bf16[i], Ref_bf16[i], 2e-4f), "matmul_f32_bf16 parity mismatch");
+        check(near(C_f8[i], Ref_f8[i], 2e-4f), "matmul_f32_f8_e4m3 parity mismatch");
+    }
+}
+
+// ============================================================================
+// 4. Tiled Conv2D & Winograd F(2x2, 3x3) Exact Parity
+// ============================================================================
+void test_conv2d_and_winograd() {
+    haven_diff::DeterministicRng rng(991);
+    haven_diff::ScratchArena arena(4u * 1024u * 1024u);
+
+    // 4a. 1x1 fast path
+    {
+        constexpr int ci = 24, co = 20, h = 11, w = 13;
+        std::vector<float> in(ci * h * w), wt(co * ci), b(co), out(co * h * w), ref(co * h * w);
+        rng.fill_normal_f32(in.data(), in.size());
+        rng.fill_normal_f32(wt.data(), wt.size());
+        rng.fill_normal_f32(b.data(), b.size());
+        haven_diff::compute::conv2d_nchw_f32(in.data(), wt.data(), b.data(), out.data(), ci, h, w, co, 1, 1, 1, 0, &arena);
+        reference_conv2d_nchw(in.data(), wt.data(), b.data(), ref.data(), ci, h, w, co, 1, 1, 1, 0);
+        for (size_t i = 0; i < out.size(); ++i) {
+            check(near(out[i], ref[i], 2e-4f), "Conv2D 1x1 mismatch");
+        }
+    }
+
+    // 4b. Strided 3x3 tiled im2col
+    {
+        constexpr int ci = 8, co = 12, h = 11, w = 13;
+        const int ho = (h + 2 - 3) / 2 + 1;
+        const int wo = (w + 2 - 3) / 2 + 1;
+        std::vector<float> in(ci * h * w), wt(co * ci * 9), b(co), out(co * ho * wo), ref(co * ho * wo);
+        rng.fill_normal_f32(in.data(), in.size());
+        rng.fill_normal_f32(wt.data(), wt.size());
+        rng.fill_normal_f32(b.data(), b.size());
+        haven_diff::compute::conv2d_nchw_f32(in.data(), wt.data(), b.data(), out.data(), ci, h, w, co, 3, 3, 2, 1, &arena);
+        reference_conv2d_nchw(in.data(), wt.data(), b.data(), ref.data(), ci, h, w, co, 3, 3, 2, 1);
+        for (size_t i = 0; i < out.size(); ++i) {
+            check(near(out[i], ref[i], 2e-4f), "Conv2D strided 3x3 mismatch");
+        }
+    }
+
+    // 4c. Winograd F(2x2, 3x3) on ODD spatial dimensions (17->19, 7x9) to verify tile boundary clipping
+    {
+        constexpr int ci = 17, co = 19, h = 7, w = 9;
+        std::vector<float> in(ci * h * w), wt(co * ci * 9), b(co), out_wino(co * h * w), ref(co * h * w);
+        rng.fill_normal_f32(in.data(), in.size());
+        rng.fill_normal_f32(wt.data(), wt.size());
+        rng.fill_normal_f32(b.data(), b.size());
+        // Scale down slightly to avoid huge F32 cancellation noise
+        for (float& x : in) x *= 0.25f;
+        for (float& x : wt) x *= 0.25f;
+
+        haven_diff::compute::conv2d_3x3_winograd_f32(in.data(), wt.data(), b.data(), out_wino.data(), ci, h, w, co, &arena);
+        reference_conv2d_nchw(in.data(), wt.data(), b.data(), ref.data(), ci, h, w, co, 3, 3, 1, 1);
+        for (size_t i = 0; i < out_wino.size(); ++i) {
+            check(near(out_wino[i], ref[i], 5e-4f), "Winograd 3x3 parity mismatch on odd spatial dims");
+        }
+    }
+}
+
+// ============================================================================
+// 5. Online FlashAttention-2 Parity (Self, Cross, GQA, Causal, Mask)
+// ============================================================================
+void test_flash_attention() {
+    haven_diff::DeterministicRng rng(1337);
+
+    // 5a. Self-attention (non-tile-multiple seq=73)
+    {
+        constexpr int H = 4, S = 73, D = 64;
+        std::vector<float> Q(H * S * D), K(H * S * D), V(H * S * D), O(H * S * D), Ref(H * S * D);
+        rng.fill_normal_f32(Q.data(), Q.size());
+        rng.fill_normal_f32(K.data(), K.size());
+        rng.fill_normal_f32(V.data(), V.size());
+        haven_diff::compute::flash_attention_f32(Q.data(), K.data(), V.data(), O.data(), H, H, S, S, D);
+        reference_attention(Q.data(), K.data(), V.data(), Ref.data(), H, H, S, S, D, 0.0f, false, nullptr);
+        for (size_t i = 0; i < O.size(); ++i) {
+            check(near(O[i], Ref[i], 1e-4f), "FlashAttention self-attn parity mismatch");
+        }
+    }
+
+    // 5b. Cross-attention + GQA + additive spatial mask (seq_q=37, seq_kv=77)
+    {
+        constexpr int H = 4, KVH = 2, SQ = 37, SKV = 77, D = 40;
+        std::vector<float> Q(H * SQ * D), K(KVH * SKV * D), V(KVH * SKV * D), O(H * SQ * D), Ref(H * SQ * D);
+        std::vector<float> mask(SQ * SKV, 0.0f);
+        rng.fill_normal_f32(Q.data(), Q.size());
+        rng.fill_normal_f32(K.data(), K.size());
+        rng.fill_normal_f32(V.data(), V.size());
+        for (int q = 0; q < SQ; ++q) {
+            for (int k = 40; k < SKV; ++k) {
+                if (q < 18) mask[static_cast<size_t>(q) * SKV + k] = -1e9f; // regional spatial masking simulation
+            }
+        }
+        haven_diff::compute::flash_attention_f32(Q.data(), K.data(), V.data(), O.data(), H, KVH, SQ, SKV, D, 0.0f, false, mask.data());
+        reference_attention(Q.data(), K.data(), V.data(), Ref.data(), H, KVH, SQ, SKV, D, 0.0f, false, mask.data());
+        for (size_t i = 0; i < O.size(); ++i) {
+            check(near(O[i], Ref[i], 1e-4f), "FlashAttention cross-attn/GQA/mask parity mismatch");
+        }
+    }
+
+    // 5c. Causal attention (CLIP / T5 style)
+    {
+        constexpr int H = 2, S = 35, D = 32;
+        std::vector<float> Q(H * S * D), K(H * S * D), V(H * S * D), O(H * S * D), Ref(H * S * D);
+        rng.fill_normal_f32(Q.data(), Q.size());
+        rng.fill_normal_f32(K.data(), K.size());
+        rng.fill_normal_f32(V.data(), V.size());
+        haven_diff::compute::flash_attention_f32(Q.data(), K.data(), V.data(), O.data(), H, H, S, S, D, 0.0f, true, nullptr);
+        reference_attention(Q.data(), K.data(), V.data(), Ref.data(), H, H, S, S, D, 0.0f, true, nullptr);
+        for (size_t i = 0; i < O.size(); ++i) {
+            check(near(O[i], Ref[i], 1e-4f), "FlashAttention causal parity mismatch");
+        }
+    }
+}
+
+// ============================================================================
+// 6. Norms, Activations, Upsample2x & 2D Axial RoPE
+// ============================================================================
+void test_norms_ops_and_rope() {
+    // GroupNorm
+    std::vector<float> gn = {1.0f, 3.0f, 5.0f, 7.0f};
+    haven_diff::compute::group_norm_f32(gn.data(), nullptr, nullptr, 2, 1, 2, 1, 1e-6f, false);
+    float mean = (gn[0] + gn[1] + gn[2] + gn[3]) * 0.25f;
+    check(near(mean, 0.0f, 1e-4f), "GroupNorm zero-mean invariant failed");
+
+    // LayerNorm
+    std::vector<float> ln = {2.0f, 4.0f, 6.0f, 8.0f};
+    haven_diff::compute::layer_norm_f32(ln.data(), nullptr, nullptr, 1, 4, 1e-6f);
+    check(near((ln[0] + ln[1] + ln[2] + ln[3]) * 0.25f, 0.0f, 1e-4f), "LayerNorm zero-mean failed");
+
+    // RMSNorm
+    std::vector<float> rn = {3.0f, 4.0f, 3.0f, 4.0f};
+    haven_diff::compute::rms_norm_f32(rn.data(), nullptr, 1, 4, 1e-6f);
+    float rms = std::sqrt((rn[0]*rn[0] + rn[1]*rn[1] + rn[2]*rn[2] + rn[3]*rn[3]) * 0.25f);
+    check(near(rms, 1.0f, 1e-4f), "RMSNorm unit-RMS invariant failed");
+
+    // GEGLU
+    std::vector<float> geglu_in = {2.0f, -1.0f, 0.0f, 10.0f}; // val=[2,-1], gate=[0,10]
+    std::vector<float> geglu_out(2);
+    haven_diff::compute::geglu_f32(geglu_in.data(), geglu_out.data(), 1, 2, true);
+    check(near(geglu_out[0], 0.0f, 1e-4f) && near(geglu_out[1], -10.0f, 1e-3f), "GEGLU output mismatch");
+
+    // Upsample 2x
+    std::vector<float> up_in = {1.0f, 2.0f, 3.0f, 4.0f}; // 1x2x2
+    std::vector<float> up_out(16, 0.0f);
+    haven_diff::compute::upsample_nearest2x_nchw_f32(up_in.data(), up_out.data(), 1, 2, 2);
+    check(near(up_out[0], 1.0f) && near(up_out[1], 1.0f) && near(up_out[4], 1.0f) && near(up_out[15], 4.0f),
+          "Upsample2x values mismatch");
+
+    // 2D Axial RoPE preserves L2 norm of every token vector
+    haven_diff::DeterministicRng rng(42);
+    constexpr int H = 2, GH = 4, GW = 4, D = 16;
+    std::vector<float> x(H * GH * GW * D);
+    rng.fill_normal_f32(x.data(), x.size());
+    std::vector<float> orig = x;
+    haven_diff::compute::apply_rope_2d_f32(x.data(), H, GH, GW, D);
+    for (int t = 0; t < H * GH * GW; ++t) {
+        double n0 = 0.0, n1 = 0.0;
+        for (int d = 0; d < D; ++d) {
+            n0 += static_cast<double>(orig[t * D + d]) * orig[t * D + d];
+            n1 += static_cast<double>(x[t * D + d]) * x[t * D + d];
+        }
+        check(near(static_cast<float>(n0), static_cast<float>(n1), 1e-4f), "2D RoPE must preserve token L2 norm");
+    }
+    // At (y=0, x=0), rotation angle is 0 -> vector unchanged; at (y=2, x=3), vector rotates
+    check(near(x[0], orig[0], 1e-5f), "2D RoPE at (0,0) should be identity");
+    check(!near(x[(2 * GW + 3) * D], orig[(2 * GW + 3) * D], 1e-3f), "2D RoPE at (2,3) should rotate");
+}
+
+// ============================================================================
+// 7. Native Quantized Dequant-GEMM Parity (Q4_0, Q8_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS)
+// ============================================================================
+void test_quantized_kernels() {
+    haven_diff::DeterministicRng rng(2026);
+    constexpr size_t M = 7, N = 19, K = 512;
+
+    std::vector<float> A(M * K), B(N * K);
+    rng.fill_normal_f32(A.data(), A.size());
+    rng.fill_normal_f32(B.data(), B.size());
+
+    std::vector<uint16_t> bias_f16(N);
+    for (size_t n = 0; n < N; ++n) bias_f16[n] = haven_diff::compute::f32_to_f16(static_cast<float>(n) * 0.1f - 0.5f);
+    haven_diff::TensorView bias_view{
+        reinterpret_cast<const uint8_t*>(bias_f16.data()),
+        bias_f16.size() * sizeof(uint16_t),
+        haven_diff::DType::F16,
+        haven_diff::TensorShape::make_contiguous({static_cast<int64_t>(N)}),
+        "bias"
+    };
+
+    const struct QuantSpec {
+        haven_diff::DType dt;
+        float min_cos;
+    } specs[] = {
+        {haven_diff::DType::Q8_0,   0.9995f},
+        {haven_diff::DType::Q6_K,   0.9990f},
+        {haven_diff::DType::Q4_K,   0.9900f},
+        {haven_diff::DType::Q4_0,   0.9850f},
+        {haven_diff::DType::IQ4_NL, 0.9900f},
+        {haven_diff::DType::IQ4_XS, 0.9900f},
+    };
+
+    for (const auto& sp : specs) {
+        const size_t row_bytes = haven_diff::dtype_storage_bytes(sp.dt, K);
+        std::vector<uint8_t> Bq(N * row_bytes);
+        std::vector<float> B_dec(N * K);
+
+        for (size_t n = 0; n < N; ++n) {
+            check(haven_diff::quant::quantize_row(sp.dt, B.data() + n * K, Bq.data() + n * row_bytes, K),
+                  "quantize_row failed");
+            check(haven_diff::quant::dequantize_row(sp.dt, Bq.data() + n * row_bytes, B_dec.data() + n * K, K),
+                  "dequantize_row failed");
+        }
+
+        const float cos = cosine_sim(B.data(), B_dec.data(), N * K);
+        check(cos >= sp.min_cos, "Quantization round-trip cosine similarity too low");
+
+        std::vector<float> C_fused(M * N), C_ref(M * N);
+        haven_diff::TensorView w_view{
+            Bq.data(),
+            Bq.size(),
+            sp.dt,
+            haven_diff::TensorShape::make_contiguous({static_cast<int64_t>(N), static_cast<int64_t>(K)}),
+            "weight"
+        };
+
+        check(haven_diff::quant::linear_f32(A.data(), w_view, &bias_view, C_fused.data(), M),
+              "linear_f32 failed for quantized weight");
+        haven_diff::compute::matmul_f32(A.data(), B_dec.data(), C_ref.data(), M, N, K, true);
+        for (size_t m = 0; m < M; ++m) {
+            for (size_t n = 0; n < N; ++n) {
+                const float ref_val = C_ref[m * N + n] + haven_diff::compute::f16_to_f32(bias_f16[n]);
+                check(near(C_fused[m * N + n], ref_val, 1e-3f),
+                      "Fused quantized AVX2 GEMM diverged from dequantized F32 reference");
+            }
+        }
+
+        // Also explicitly test M=1 GEMV fused AVX2 dot_f32_quant path
+        std::vector<float> C_gemv(N);
+        check(haven_diff::quant::linear_f32(A.data(), w_view, &bias_view, C_gemv.data(), 1),
+              "linear_f32 M=1 GEMV failed");
+        for (size_t n = 0; n < N; ++n) {
+            const float ref_val = C_ref[n] + haven_diff::compute::f16_to_f32(bias_f16[n]);
+            check(near(C_gemv[n], ref_val, 1e-3f), "M=1 fused quantized GEMV diverged from reference");
+        }
+    }
+}
+
+// ============================================================================
+// 8. IDiffBackend Dispatch (CPU AVX2 Backend)
+// ============================================================================
+void test_backend_dispatch() {
+    auto backend = haven_diff::create_cpu_backend();
+    check(backend != nullptr && backend->kind() == haven_diff::BackendKind::CpuAvx2, "CPU backend init failed");
+
+    haven_diff::ScratchArena arena(2u * 1024u * 1024u);
+    // Conv2D with F16 weights through IDiffBackend
+    std::vector<float> img(9, 1.0f);
+    std::vector<uint16_t> kern_f16(9, haven_diff::compute::f32_to_f16(1.0f));
+    float bias = 0.5f;
+    std::vector<float> out(9, 0.0f);
+
+    haven_diff::TensorView w_tv{
+        reinterpret_cast<const uint8_t*>(kern_f16.data()), kern_f16.size() * 2,
+        haven_diff::DType::F16, haven_diff::TensorShape::make_contiguous({1, 1, 3, 3}), "conv.w"
+    };
+    haven_diff::TensorView b_tv{
+        reinterpret_cast<const uint8_t*>(&bias), sizeof(float),
+        haven_diff::DType::F32, haven_diff::TensorShape::make_contiguous({1}), "conv.b"
+    };
+
+    check(backend->conv2d_nchw(img.data(), w_tv, &b_tv, out.data(), 1, 3, 3, 1, 3, 3, 1, 1, &arena),
+          "Backend conv2d_nchw F16 failed");
+    check(near(out[0], 4.5f) && near(out[1], 6.5f) && near(out[4], 9.5f), "Backend conv2d values mismatch");
+}
+
+// ============================================================================
+// 9. Zero-Copy Safetensors (incl. FP8 & Scalar) & GGUF v3 (incl. Q6_K/IQ4_XS)
+// ============================================================================
+void test_safetensors_and_gguf_mmap() {
+    const auto tmp_st = std::filesystem::temp_directory_path() / "haven_diff_test_model.safetensors";
     {
         const std::string header =
             "{\"__metadata__\":{\"arch\":\"sdxl\"},"
-            "\"conditioner.embedders.0.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}";
+            "\"conditioner.embedders.0.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},"
+            "\"logit_scale\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[16,20]},"
+            "\"fp8_proj\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[20,22]}}";
         const uint64_t hlen = static_cast<uint64_t>(header.size());
-        std::ofstream f(tmp, std::ios::binary);
+        std::ofstream f(tmp_st, std::ios::binary);
         f.write(reinterpret_cast<const char*>(&hlen), 8);
         f.write(header.data(), static_cast<std::streamsize>(header.size()));
-        const float vals[4] = {1.5f, -2.5f, 3.5f, -4.5f};
+        const float vals[5] = {1.5f, -2.5f, 3.5f, -4.5f, 2.75f};
         f.write(reinterpret_cast<const char*>(vals), sizeof(vals));
+        const uint8_t fp8_vals[2] = {haven_diff::compute::f32_to_f8_e4m3(1.5f), haven_diff::compute::f32_to_f8_e4m3(-2.0f)};
+        f.write(reinterpret_cast<const char*>(fp8_vals), sizeof(fp8_vals));
     }
 
     std::string err;
-    auto archive = haven_diff::WeightArchive::open(tmp.string(), err);
-    check(archive != nullptr, err.c_str());
-    check(archive->format() == haven_diff::ArchiveFormat::Safetensors, "Format should be Safetensors");
-    check(haven_diff::detect_model_family(*archive) == haven_diff::ModelFamily::Sdxl, "SDXL detection failed");
-    auto tv = archive->find_tensor("conditioner.embedders.0.weight");
+    auto st = haven_diff::WeightArchive::open(tmp_st.string(), err);
+    check(st != nullptr, err.c_str());
+    check(st->format() == haven_diff::ArchiveFormat::Safetensors, "Format should be Safetensors");
+    check(haven_diff::detect_model_family(*st) == haven_diff::ModelFamily::Sdxl, "SDXL detection failed");
+    auto tv = st->find_tensor("conditioner.embedders.0.weight");
     check(tv.has_value() && tv->valid() && tv->numel() == 4, "Tensor lookup failed");
     check(near(tv->as<float>()[0], 1.5f) && near(tv->as<float>()[3], -4.5f), "Mapped float values wrong");
-    archive.reset();
-    std::filesystem::remove(tmp);
-}
+    auto sc = st->find_tensor("logit_scale");
+    check(sc.has_value() && sc->numel() == 1 && near(sc->as<float>()[0], 2.75f), "0-D scalar Safetensors failed");
+    auto fp8 = st->find_tensor("fp8_proj");
+    check(fp8.has_value() && fp8->dtype == haven_diff::DType::F8_E4M3 &&
+          near(haven_diff::compute::f8_e4m3_to_f32(fp8->data[0]), 1.5f, 0.1f), "FP8 Safetensors failed");
+    st.reset();
+    std::filesystem::remove(tmp_st);
 
-void test_gguf_mmap() {
-    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_flux.gguf";
+    // GGUF v3 with DiffusionForge architecture & Q6_K tensor
+    const auto tmp_gg = std::filesystem::temp_directory_path() / "haven_diff_test_forge.gguf";
     {
         std::vector<uint8_t> buf;
         buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
         write_bytes_u32(buf, 3); // version
-        write_bytes_u64(buf, 1); // tensor_count
+        write_bytes_u64(buf, 2); // tensor_count
         write_bytes_u64(buf, 1); // kv_count
 
         write_gguf_string(buf, "general.architecture");
-        write_bytes_u32(buf, 8); // string type
-        write_gguf_string(buf, "flux");
+        write_bytes_u32(buf, 8);
+        write_gguf_string(buf, "diffusion_forge");
 
-        write_gguf_string(buf, "double_blocks.0.img_attn.qkv.weight");
-        write_bytes_u32(buf, 2); // n_dims
-        write_bytes_u64(buf, 2); // dim0 (inner)
-        write_bytes_u64(buf, 3); // dim1 (outer)
-        write_bytes_u32(buf, 0); // F32
-        write_bytes_u64(buf, 0); // rel_offset
+        write_gguf_string(buf, "dit.blocks.0.qkv.weight");
+        write_bytes_u32(buf, 2);
+        write_bytes_u64(buf, 256); // dim0 (inner)
+        write_bytes_u64(buf, 2);   // dim1 (outer)
+        write_bytes_u32(buf, 14);  // Q6_K
+        write_bytes_u64(buf, 0);   // rel_offset (size = 2 * 210 = 420 bytes)
+
+        write_gguf_string(buf, "dit.blocks.0.norm.weight");
+        write_bytes_u32(buf, 1);
+        write_bytes_u64(buf, 4);
+        write_bytes_u32(buf, 0);   // F32
+        write_bytes_u64(buf, 448); // 32-byte aligned after 420
 
         while ((buf.size() % 32) != 0) buf.push_back(0);
-        const float vals[6] = {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f};
-        const auto* raw = reinterpret_cast<const uint8_t*>(vals);
-        buf.insert(buf.end(), raw, raw + sizeof(vals));
+        buf.resize(buf.size() + 448, 0);
+        const float nvals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        const auto* raw = reinterpret_cast<const uint8_t*>(nvals);
+        buf.insert(buf.end(), raw, raw + sizeof(nvals));
 
-        std::ofstream f(tmp, std::ios::binary);
+        std::ofstream f(tmp_gg, std::ios::binary);
         f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     }
 
-    std::string err;
-    auto archive = haven_diff::WeightArchive::open(tmp.string(), err);
-    check(archive != nullptr, err.c_str());
-    check(archive->format() == haven_diff::ArchiveFormat::Gguf && archive->format_version() == 3, "GGUF v3 expected");
-    check(haven_diff::detect_model_family(*archive) == haven_diff::ModelFamily::FluxDiT, "Flux detection failed");
-    auto tv = archive->find_tensor("double_blocks.0.img_attn.qkv.weight");
-    check(tv.has_value() && tv->shape.dims == std::vector<int64_t>({3, 2}), "GGUF shape order mismatch");
-    check(near(tv->as<float>()[0], 10.0f) && near(tv->as<float>()[5], 60.0f), "GGUF tensor payload mismatch");
-    archive.reset();
-    std::filesystem::remove(tmp);
+    auto gg = haven_diff::WeightArchive::open(tmp_gg.string(), err);
+    check(gg != nullptr, err.c_str());
+    check(haven_diff::detect_model_family(*gg) == haven_diff::ModelFamily::DiffusionForgeDiT, "DiffusionForge detection failed");
+    auto q6 = gg->find_tensor("dit.blocks.0.qkv.weight");
+    check(q6.has_value() && q6->dtype == haven_diff::DType::Q6_K && q6->byte_size == 420, "GGUF Q6_K size/dtype mismatch");
+    auto nw = gg->find_tensor("dit.blocks.0.norm.weight");
+    check(nw.has_value() && near(nw->as<float>()[3], 4.0f), "GGUF F32 payload mismatch");
+    gg.reset();
+    std::filesystem::remove(tmp_gg);
 }
 
-struct MockTextEncoder final : public haven_diff::ITextEncoder {
-    bool encode(const std::string&, haven_diff::Conditioning& out, std::string&) override {
-        out.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 4});
-        out.pooled = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 4});
+// ============================================================================
+// 10. Schedulers (Euler, Euler_a, DPM++ 2M Karras, LCM, RectifiedFlow) & CFG
+// ============================================================================
+struct TaggedTextEncoder final : public haven_diff::ITextEncoder {
+    bool encode(const std::string& prompt, haven_diff::Conditioning& out, std::string&) override {
+        out.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 1});
+        out.pooled = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 1});
+        out.context.f32_data()[0] = (prompt == "neg") ? 0.0f : 1.0f;
         return true;
     }
 };
 
-struct ConstantTargetDenoiser final : public haven_diff::IDenoiser {
-    explicit ConstantTargetDenoiser(std::vector<float> initial_noise)
-        : initial_noise_(std::move(initial_noise)) {}
+struct FlowCfgTestDenoiser final : public haven_diff::IDenoiser {
+    explicit FlowCfgTestDenoiser(std::vector<float> initial_noise, float target_cond, float target_uncond)
+        : initial_noise_(std::move(initial_noise)), target_cond_(target_cond), target_uncond_(target_uncond) {}
 
     haven_diff::ModelFamily family() const noexcept override { return haven_diff::ModelFamily::FluxDiT; }
     int latent_channels() const noexcept override { return 4; }
@@ -195,18 +641,23 @@ struct ConstantTargetDenoiser final : public haven_diff::IDenoiser {
 
     bool predict(const haven_diff::TensorBuffer&,
                  double,
-                 const haven_diff::Conditioning&,
+                 const haven_diff::Conditioning& cond,
                  haven_diff::TensorBuffer& out,
                  std::string&) override {
+        ++call_count;
+        const bool is_cond = cond.context.f32_data()[0] > 0.5f;
+        const float target = is_cond ? target_cond_ : target_uncond_;
         float* dst = out.f32_data();
         for (size_t i = 0; i < initial_noise_.size(); ++i) {
-            // Rectified Flow velocity v = x_1 - x_0; choosing x_0 = 0.25 => v = eps - 0.25
-            dst[i] = initial_noise_[i] - 0.25f;
+            dst[i] = initial_noise_[i] - target;
         }
         return true;
     }
 
     std::vector<float> initial_noise_;
+    float target_cond_;
+    float target_uncond_;
+    int call_count = 0;
 };
 
 struct IdentityVae final : public haven_diff::IVaeDecoder {
@@ -229,47 +680,120 @@ struct IdentityVae final : public haven_diff::IVaeDecoder {
     }
 };
 
-void test_scheduler_and_pipeline() {
-    haven_diff::GenerationRequest req;
-    req.width = 16;
-    req.height = 16;
-    req.steps = 4;
-    req.seed = 12345;
-    req.sampler = haven_diff::SamplerKind::RectifiedFlow;
+void test_schedulers_cfg_and_pipeline() {
+    // 10a. RectifiedFlow + CFG verification:
+    // target_uncond = 0.1, target_cond = 0.2, cfg_scale = 5.0 => effective target = 0.1 + 5.0 * (0.2 - 0.1) = 0.6!
+    {
+        haven_diff::GenerationRequest req;
+        req.prompt = "pos";
+        req.negative_prompt = "neg";
+        req.width = 16;
+        req.height = 16;
+        req.steps = 4;
+        req.cfg_scale = 5.0f;
+        req.seed = 12345;
+        req.sampler = haven_diff::SamplerKind::RectifiedFlow;
 
-    // Precompute identical RNG noise for exact rectified flow analytical convergence to x0 = 0.25
-    haven_diff::DeterministicRng ref_rng(req.seed);
-    std::vector<float> eps(4 * 2 * 2);
-    ref_rng.fill_normal_f32(eps.data(), eps.size());
+        haven_diff::DeterministicRng ref_rng(req.seed);
+        std::vector<float> eps(4 * 2 * 2);
+        ref_rng.fill_normal_f32(eps.data(), eps.size());
 
-    haven_diff::DiffusionSession session(
-        std::make_unique<MockTextEncoder>(),
-        std::make_unique<ConstantTargetDenoiser>(eps),
-        std::make_unique<IdentityVae>());
+        auto denoiser = std::make_unique<FlowCfgTestDenoiser>(eps, 0.2f, 0.1f);
+        auto* raw_denoiser = denoiser.get();
 
-    haven_diff::ImageRgb8 img;
-    std::string err;
-    check(session.generate(req, img, err), err.c_str());
-    check(img.valid() && img.width == 2 && img.height == 2, "Decoded dimensions wrong");
-    // 0.25 * 255 = 63.75 -> 64
-    check(img.pixels[0] >= 63 && img.pixels[0] <= 65, "RectifiedFlow convergence mismatch");
+        int progress_calls = 0;
+        req.on_progress = [&](const haven_diff::GenerationProgress&) {
+            ++progress_calls;
+            return true;
+        };
 
-    const auto tmp_ppm = std::filesystem::temp_directory_path() / "haven_diff_test_out.ppm";
-    check(haven_diff::save_ppm(tmp_ppm.string(), img, err), err.c_str());
-    check(std::filesystem::file_size(tmp_ppm) > 10, "PPM output empty");
-    std::filesystem::remove(tmp_ppm);
+        haven_diff::DiffusionSession session(
+            std::make_unique<TaggedTextEncoder>(),
+            std::move(denoiser),
+            std::make_unique<IdentityVae>());
+
+        haven_diff::ImageRgb8 img;
+        std::string err;
+        check(session.generate(req, img, err), err.c_str());
+        check(raw_denoiser->call_count == 8, "CFG>1 must run 2 denoiser passes per step");
+        check(progress_calls == 5, "Progress callback should fire steps+1 times");
+        // 0.6 * 255 = 153
+        check(img.pixels[0] >= 152 && img.pixels[0] <= 154, "CFG effective guidance target mismatch");
+
+        // Verify cfg_scale = 1.0 skips uncond pass
+        raw_denoiser->call_count = 0;
+        req.cfg_scale = 1.0f;
+        check(session.generate(req, img, err), err.c_str());
+        check(raw_denoiser->call_count == 4, "CFG==1.0 must skip uncond pass (1 pass/step)");
+        // 0.2 * 255 = 51
+        check(img.pixels[0] >= 50 && img.pixels[0] <= 52, "CFG==1.0 convergence mismatch");
+
+        const auto tmp_ppm = std::filesystem::temp_directory_path() / "haven_diff_test_out.ppm";
+        check(haven_diff::save_ppm(tmp_ppm.string(), img, err), err.c_str());
+        check(std::filesystem::file_size(tmp_ppm) > 10, "PPM output empty");
+        std::filesystem::remove(tmp_ppm);
+    }
+
+    // 10b. DPM++ 2M Karras exact convergence when denoiser predicts exact eps = (x - x0) / sigma
+    {
+        haven_diff::NoiseScheduler sched(haven_diff::SamplerKind::Dpmpp2mKarras, 10);
+        const float target_x0 = 0.75f;
+        const float eps_init = -1.25f;
+        float x = eps_init * static_cast<float>(sched.schedule().front().sigma);
+        float prev_d = 0.0f;
+        for (int i = 0; i < sched.steps(); ++i) {
+            const float sigma = static_cast<float>(sched.schedule()[static_cast<size_t>(i)].sigma);
+            const float eps_pred = (x - target_x0) / sigma;
+            sched.step(i, &eps_pred, &x, 1, nullptr, haven_diff::PredictionType::Epsilon, &prev_d);
+        }
+        check(near(x, target_x0, 1e-3f), "DPM++ 2M Karras exact convergence failed");
+    }
+
+    // 10c. V-Prediction exact denoising check (v = alpha*eps - sigma_vp*x0 -> denoised == x0)
+    {
+        const float sigma = 2.5f;
+        const float x0 = 0.4f;
+        const float eps = -0.8f;
+        const float x = x0 + sigma * eps;
+        // In k-diffusion normalized coordinates: alpha = 1/sqrt(s^2+1), sigma_vp = s/sqrt(s^2+1)
+        const float denom = std::sqrt(sigma * sigma + 1.0f);
+        const float v = (eps - sigma * x0) / denom;
+        const float pred_x0 = haven_diff::NoiseScheduler::to_denoised(haven_diff::PredictionType::VPrediction, x, sigma, v);
+        check(near(pred_x0, x0, 1e-5f), "VPrediction to_denoised identity failed");
+    }
+
+    // 10d. EulerAncestral & LCM zero-alloc smoke convergence
+    {
+        haven_diff::DeterministicRng rng(99);
+        for (auto kind : {haven_diff::SamplerKind::EulerAncestral, haven_diff::SamplerKind::Lcm}) {
+            haven_diff::NoiseScheduler sched(kind, 6);
+            const float target_x0 = 0.5f;
+            float x = 0.9f * static_cast<float>(sched.schedule().front().sigma);
+            for (int i = 0; i < sched.steps(); ++i) {
+                const float sigma = static_cast<float>(sched.schedule()[static_cast<size_t>(i)].sigma);
+                const float eps_pred = (x - target_x0) / sigma;
+                sched.step(i, &eps_pred, &x, 1, &rng, haven_diff::PredictionType::Epsilon);
+            }
+            check(near(x, target_x0, 1e-3f), "Ancestral/LCM final step must converge cleanly to x0");
+        }
+    }
 }
 
 } // namespace
 
 int main() {
     try {
-        test_tensor_and_dtype();
-        test_compute_kernels();
-        test_safetensors_mmap();
-        test_gguf_mmap();
-        test_scheduler_and_pipeline();
-        std::cout << "ALL 5 CLEAN-ROOM HAVEN-DIFFUSION FRAMEWORK TESTS PASSED (AVX2="
+        test_tensor_and_arena();
+        test_precision_conversions();
+        test_blocked_gemm_and_mixed_precision();
+        test_conv2d_and_winograd();
+        test_flash_attention();
+        test_norms_ops_and_rope();
+        test_quantized_kernels();
+        test_backend_dispatch();
+        test_safetensors_and_gguf_mmap();
+        test_schedulers_cfg_and_pipeline();
+        std::cout << "ALL 10 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0/1 TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

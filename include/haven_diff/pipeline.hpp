@@ -5,6 +5,7 @@
 #include "haven_diff/weights.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,17 @@ enum class ModelFamily : uint8_t {
     Unknown = 0,
     Sdxl = 1,
     FluxDiT = 2,
+    Sd15 = 3,
+    DiffusionForgeDiT = 4,
+    VaeStandalone = 5,
+    TextEncoderStandalone = 6,
+};
+
+struct GenerationProgress {
+    int step = 0;
+    int total_steps = 0;
+    double sigma = 0.0;
+    double timestep = 0.0;
 };
 
 struct GenerationRequest {
@@ -24,8 +36,10 @@ struct GenerationRequest {
     int height = 1024;
     int steps = 20;
     float cfg_scale = 5.5f;
+    float flow_shift = 3.0f;
     uint64_t seed = 42;
     SamplerKind sampler = SamplerKind::Euler;
+    std::function<bool(const GenerationProgress&)> on_progress; // return false to cancel
 };
 
 struct ImageRgb8 {
@@ -58,6 +72,12 @@ public:
     virtual ModelFamily family() const noexcept = 0;
     virtual int latent_channels() const noexcept = 0;
     virtual int spatial_compression() const noexcept = 0;
+    virtual PredictionType prediction_type() const noexcept {
+        const auto fam = family();
+        return (fam == ModelFamily::FluxDiT || fam == ModelFamily::DiffusionForgeDiT)
+            ? PredictionType::FlowVelocity
+            : PredictionType::Epsilon;
+    }
     virtual bool predict(const TensorBuffer& latent,
                          double timestep,
                          const Conditioning& cond,
@@ -89,5 +109,6 @@ private:
 
 bool save_ppm(const std::string& path, const ImageRgb8& image, std::string& error);
 ModelFamily detect_model_family(const WeightArchive& archive) noexcept;
+const char* model_family_name(ModelFamily family) noexcept;
 
 } // namespace haven_diff
