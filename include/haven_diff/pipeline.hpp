@@ -108,6 +108,7 @@ private:
 };
 
 bool save_ppm(const std::string& path, const ImageRgb8& image, std::string& error);
+bool save_png(const std::string& path, const ImageRgb8& image, std::string& error);
 ModelFamily detect_model_family(const WeightArchive& archive) noexcept;
 const char* model_family_name(ModelFamily family) noexcept;
 

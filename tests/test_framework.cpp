@@ -7,6 +7,7 @@
 #include "haven_diff/scheduler.hpp"
 #include "haven_diff/tensor.hpp"
 #include "haven_diff/tokenizer.hpp"
+#include "haven_diff/unet.hpp"
 #include "haven_diff/vae.hpp"
 #include "haven_diff/weights.hpp"
 
@@ -1118,6 +1119,176 @@ void test_taesd_and_tiled_vae() {
     }
 }
 
+// ============================================================================
+// 14. Clean-Room SD1.5 / SDXL UNet Forward, Full DiffusionSession & PNG Writer
+// ============================================================================
+void test_unet_and_png_pipeline() {
+    haven_diff::DeterministicRng rng(9001);
+    auto backend = haven_diff::create_cpu_backend();
+
+    auto build_mini_unet = [&](MiniSafetensorsBuilder& sb, bool is_sdxl) {
+        constexpr int C = 16;
+        constexpr int T = 32;
+        constexpr int CTX = 16;
+        const std::string p = "model.diffusion_model.";
+
+        sb.add_normal(p + "time_embed.0.weight", {T, C}, rng, 0.1f);
+        sb.add_filled(p + "time_embed.0.bias", {T}, 0.0f);
+        sb.add_normal(p + "time_embed.2.weight", {T, T}, rng, 0.1f);
+        sb.add_filled(p + "time_embed.2.bias", {T}, 0.0f);
+
+        if (is_sdxl) {
+            constexpr int LBL = 16 + 6 * 8; // pooled=16 + 6 micro-cond * 8 = 64
+            sb.add_normal(p + "label_emb.0.0.weight", {T, LBL}, rng, 0.1f);
+            sb.add_filled(p + "label_emb.0.0.bias", {T}, 0.0f);
+            sb.add_normal(p + "label_emb.0.2.weight", {T, T}, rng, 0.1f);
+            sb.add_filled(p + "label_emb.0.2.bias", {T}, 0.0f);
+        }
+
+        auto add_res = [&](const std::string& rp, int ci, int co) {
+            sb.add_filled(rp + ".in_layers.0.weight", {ci}, 1.0f);
+            sb.add_filled(rp + ".in_layers.0.bias", {ci}, 0.0f);
+            sb.add_normal(rp + ".in_layers.2.weight", {co, ci, 3, 3}, rng, 0.05f);
+            sb.add_filled(rp + ".in_layers.2.bias", {co}, 0.0f);
+            sb.add_normal(rp + ".emb_layers.1.weight", {co, T}, rng, 0.05f);
+            sb.add_filled(rp + ".emb_layers.1.bias", {co}, 0.0f);
+            sb.add_filled(rp + ".out_layers.0.weight", {co}, 1.0f);
+            sb.add_filled(rp + ".out_layers.0.bias", {co}, 0.0f);
+            sb.add_normal(rp + ".out_layers.3.weight", {co, co, 3, 3}, rng, 0.05f);
+            sb.add_filled(rp + ".out_layers.3.bias", {co}, 0.0f);
+            if (ci != co) {
+                sb.add_normal(rp + ".skip_connection.weight", {co, ci, 1, 1}, rng, 0.1f);
+                sb.add_filled(rp + ".skip_connection.bias", {co}, 0.0f);
+            }
+        };
+
+        auto add_st = [&](const std::string& sp, int ch, int depth) {
+            sb.add_filled(sp + ".norm.weight", {ch}, 1.0f);
+            sb.add_filled(sp + ".norm.bias", {ch}, 0.0f);
+            if (is_sdxl) {
+                sb.add_normal(sp + ".proj_in.weight", {ch, ch}, rng, 0.05f);
+                sb.add_normal(sp + ".proj_out.weight", {ch, ch}, rng, 0.05f);
+            } else {
+                sb.add_normal(sp + ".proj_in.weight", {ch, ch, 1, 1}, rng, 0.05f);
+                sb.add_normal(sp + ".proj_out.weight", {ch, ch, 1, 1}, rng, 0.05f);
+            }
+            sb.add_filled(sp + ".proj_in.bias", {ch}, 0.0f);
+            sb.add_filled(sp + ".proj_out.bias", {ch}, 0.0f);
+            for (int b = 0; b < depth; ++b) {
+                const std::string tp = sp + ".transformer_blocks." + std::to_string(b);
+                sb.add_filled(tp + ".norm1.weight", {ch}, 1.0f);
+                sb.add_filled(tp + ".norm1.bias", {ch}, 0.0f);
+                sb.add_normal(tp + ".attn1.to_q.weight", {ch, ch}, rng, 0.05f);
+                sb.add_normal(tp + ".attn1.to_k.weight", {ch, ch}, rng, 0.05f);
+                sb.add_normal(tp + ".attn1.to_v.weight", {ch, ch}, rng, 0.05f);
+                sb.add_normal(tp + ".attn1.to_out.0.weight", {ch, ch}, rng, 0.05f);
+                sb.add_filled(tp + ".attn1.to_out.0.bias", {ch}, 0.0f);
+                sb.add_filled(tp + ".norm2.weight", {ch}, 1.0f);
+                sb.add_filled(tp + ".norm2.bias", {ch}, 0.0f);
+                sb.add_normal(tp + ".attn2.to_q.weight", {ch, ch}, rng, 0.05f);
+                sb.add_normal(tp + ".attn2.to_k.weight", {ch, CTX}, rng, 0.05f);
+                sb.add_normal(tp + ".attn2.to_v.weight", {ch, CTX}, rng, 0.05f);
+                sb.add_normal(tp + ".attn2.to_out.0.weight", {ch, ch}, rng, 0.05f);
+                sb.add_filled(tp + ".attn2.to_out.0.bias", {ch}, 0.0f);
+                sb.add_filled(tp + ".norm3.weight", {ch}, 1.0f);
+                sb.add_filled(tp + ".norm3.bias", {ch}, 0.0f);
+                sb.add_normal(tp + ".ff.net.0.proj.weight", {ch * 4, ch}, rng, 0.05f);
+                sb.add_filled(tp + ".ff.net.0.proj.bias", {ch * 4}, 0.0f);
+                sb.add_normal(tp + ".ff.net.2.weight", {ch, ch * 2}, rng, 0.05f);
+                sb.add_filled(tp + ".ff.net.2.bias", {ch}, 0.0f);
+            }
+        };
+
+        // 3 input_blocks: 0=conv_in (C), 1=Res+ST (C), 2=Downsample (C)
+        sb.add_normal(p + "input_blocks.0.0.weight", {C, 4, 3, 3}, rng, 0.1f);
+        sb.add_filled(p + "input_blocks.0.0.bias", {C}, 0.0f);
+        add_res(p + "input_blocks.1.0", C, C);
+        add_st(p + "input_blocks.1.1", C, is_sdxl ? 2 : 1);
+        sb.add_normal(p + "input_blocks.2.0.op.weight", {C, C, 3, 3}, rng, 0.05f);
+        sb.add_filled(p + "input_blocks.2.0.op.bias", {C}, 0.0f);
+
+        // middle_block: Res -> ST -> Res
+        add_res(p + "middle_block.0", C, C);
+        add_st(p + "middle_block.1", C, 1);
+        add_res(p + "middle_block.2", C, C);
+
+        // 3 output_blocks matching the 3 skips:
+        // 0: pop skip[2] (C, half-res) -> cat 2C -> Res(2C->C) -> Upsample
+        add_res(p + "output_blocks.0.0", 2 * C, C);
+        sb.add_normal(p + "output_blocks.0.1.conv.weight", {C, C, 3, 3}, rng, 0.05f);
+        sb.add_filled(p + "output_blocks.0.1.conv.bias", {C}, 0.0f);
+        // 1: pop skip[1] (C, full-res) -> cat 2C -> Res(2C->C) -> ST
+        add_res(p + "output_blocks.1.0", 2 * C, C);
+        add_st(p + "output_blocks.1.1", C, 1);
+        // 2: pop skip[0] (C, full-res) -> cat 2C -> Res(2C->C)
+        add_res(p + "output_blocks.2.0", 2 * C, C);
+
+        sb.add_filled(p + "out.0.weight", {C}, 1.0f);
+        sb.add_filled(p + "out.0.bias", {C}, 0.0f);
+        sb.add_normal(p + "out.2.weight", {4, C, 3, 3}, rng, 0.1f);
+        sb.add_filled(p + "out.2.bias", {4}, 0.0f);
+    };
+
+    for (bool is_sdxl : {false, true}) {
+        MiniSafetensorsBuilder sb;
+        build_mini_unet(sb, is_sdxl);
+        const auto tmp = std::filesystem::temp_directory_path() /
+            (is_sdxl ? "haven_diff_test_unet_sdxl.safetensors" : "haven_diff_test_unet_sd15.safetensors");
+        sb.write_to(tmp);
+
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+
+        auto unet = haven_diff::UnetDenoiser::create_auto(*ar, *backend, err);
+        check(unet != nullptr, err.c_str());
+        check(unet->family() == (is_sdxl ? haven_diff::ModelFamily::Sdxl : haven_diff::ModelFamily::Sd15),
+              "UNet family detection mismatch");
+
+        haven_diff::TensorBuffer lat(haven_diff::DType::F32, {1, 4, 4, 4});
+        rng.fill_normal_f32(lat.f32_data(), static_cast<size_t>(lat.shape().numel()));
+
+        haven_diff::Conditioning cond;
+        cond.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {6, 16});
+        rng.fill_normal_f32(cond.context.f32_data(), static_cast<size_t>(cond.context.shape().numel()));
+        if (is_sdxl) {
+            cond.pooled = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 16});
+            rng.fill_normal_f32(cond.pooled.f32_data(), static_cast<size_t>(cond.pooled.shape().numel()));
+        }
+
+        haven_diff::TensorBuffer pred;
+        check(unet->predict(lat, 500.0, cond, pred, err), err.c_str());
+        check(pred.shape().dims == std::vector<int64_t>({1, 4, 4, 4}), "UNet prediction shape mismatch");
+        for (int64_t i = 0; i < pred.shape().numel(); ++i) {
+            check(std::isfinite(pred.f32_data()[i]), "UNet produced non-finite prediction");
+        }
+
+        unet.reset();
+        ar.reset();
+        std::filesystem::remove(tmp);
+    }
+
+    // Zero-dependency PNG writer verification
+    haven_diff::ImageRgb8 img;
+    img.width = 8;
+    img.height = 6;
+    img.pixels.resize(8 * 6 * 3);
+    for (size_t i = 0; i < img.pixels.size(); ++i) img.pixels[i] = static_cast<uint8_t>((i * 17) & 0xFFu);
+
+    const auto tmp_png = std::filesystem::temp_directory_path() / "haven_diff_test_out.png";
+    std::string err;
+    check(haven_diff::save_png(tmp_png.string(), img, err), err.c_str());
+    std::ifstream pf(tmp_png, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    pf.close();
+    check(bytes.size() > 64, "PNG file too small");
+    const uint8_t sig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    check(std::memcmp(bytes.data(), sig, 8) == 0, "PNG signature mismatch");
+    check(std::memcmp(bytes.data() + 12, "IHDR", 4) == 0, "PNG missing IHDR chunk");
+    check(std::memcmp(bytes.data() + bytes.size() - 8, "IEND", 4) == 0, "PNG missing IEND chunk");
+    std::filesystem::remove(tmp_png);
+}
+
 } // namespace
 
 int main() {
@@ -1135,7 +1306,8 @@ int main() {
         test_clip_bpe_and_emphasis();
         test_clip_l_and_openclip_dual();
         test_taesd_and_tiled_vae();
-        std::cout << "ALL 13 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3A TESTS PASSED (AVX2="
+        test_unet_and_png_pipeline();
+        std::cout << "ALL 14 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3B TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

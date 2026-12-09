@@ -143,6 +143,110 @@ bool save_ppm(const std::string& path, const ImageRgb8& image, std::string& erro
     return true;
 }
 
+bool save_png(const std::string& path, const ImageRgb8& image, std::string& error) {
+    if (!image.valid()) {
+        error = "Cannot write invalid RGB8 image to PNG";
+        return false;
+    }
+
+    auto push_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >>  8) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>( v        & 0xFFu));
+    };
+
+    auto crc32_ieee = [](const uint8_t* data, size_t len, uint32_t crc = 0xFFFFFFFFu) -> uint32_t {
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= data[i];
+            for (int b = 0; b < 8; ++b) {
+                crc = (crc >> 1) ^ (0xEDB88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
+            }
+        }
+        return crc;
+    };
+
+    auto write_chunk = [&](std::vector<uint8_t>& dst, const char type[4], const uint8_t* payload, size_t len) {
+        push_be32(dst, static_cast<uint32_t>(len));
+        dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(type), reinterpret_cast<const uint8_t*>(type) + 4);
+        if (len > 0) dst.insert(dst.end(), payload, payload + len);
+        uint32_t crc = crc32_ieee(reinterpret_cast<const uint8_t*>(type), 4);
+        if (len > 0) crc = crc32_ieee(payload, len, crc);
+        push_be32(dst, crc ^ 0xFFFFFFFFu);
+    };
+
+    // Build raw filtered scanlines (filter type 0 per row)
+    const size_t row_rgb = static_cast<size_t>(image.width) * 3u;
+    const size_t raw_size = static_cast<size_t>(image.height) * (1u + row_rgb);
+    std::vector<uint8_t> raw;
+    raw.reserve(raw_size);
+    for (int y = 0; y < image.height; ++y) {
+        raw.push_back(0x00u);
+        const uint8_t* row = image.pixels.data() + static_cast<size_t>(y) * row_rgb;
+        raw.insert(raw.end(), row, row + row_rgb);
+    }
+
+    // Wrap raw scanlines in RFC 1950/1951 stored-block zlib stream
+    std::vector<uint8_t> zlib;
+    zlib.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 6u);
+    zlib.push_back(0x78u); // CMF: DEFLATE, 32K window
+    zlib.push_back(0x01u); // FLG: no preset dict, FCHECK valid ((0x78*256+0x01)%31 == 0)
+
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
+        const bool is_final = (pos + chunk == raw.size());
+        zlib.push_back(is_final ? 0x01u : 0x00u);
+        const uint16_t len16 = static_cast<uint16_t>(chunk);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlib.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zlib.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
+        zlib.insert(zlib.end(), raw.data() + pos, raw.data() + pos + chunk);
+        pos += chunk;
+    }
+
+    // Adler-32 checksum
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    push_be32(zlib, (s2 << 16) | s1);
+
+    // Assemble PNG file
+    static constexpr uint8_t kPngSig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    std::vector<uint8_t> png;
+    png.reserve(zlib.size() + 128u);
+    png.insert(png.end(), kPngSig, kPngSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(13);
+    push_be32(ihdr, static_cast<uint32_t>(image.width));
+    push_be32(ihdr, static_cast<uint32_t>(image.height));
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(2u); // RGB color type
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(0u); // interlace
+    write_chunk(png, "IHDR", ihdr.data(), ihdr.size());
+    write_chunk(png, "IDAT", zlib.data(), zlib.size());
+    write_chunk(png, "IEND", nullptr, 0);
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        error = "Failed to open PNG output path: " + path;
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    if (!out) {
+        error = "Failed writing PNG payload to " + path;
+        return false;
+    }
+    return true;
+}
+
 ModelFamily detect_model_family(const WeightArchive& archive) noexcept {
     const auto& meta = archive.metadata();
     auto arch_it = meta.find("general.architecture");

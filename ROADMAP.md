@@ -24,10 +24,10 @@ Sovereign, zero-dependency ISO C++20 diffusion engine by **Barrer Software (`ssf
 - **T5-XXL SentencePiece + Embedder**: Clean SentencePiece encoder for Flux/SD3 flow models with optional quantized/mmap storage so embeddings stay fast on 6-core workstation CPUs *(Next)*.
 - **Clean CFG + Aspect Discipline**: Proper guidance scaling (`cfg`, negative embedding normalization, and native-bucket AutoCap constraints so SDXL/Flux never stretch into multi-limb artifacts).
 
-## Phase 3 — First-Class Diffusion Architectures & Samplers *(TAESD & Tiled AutoencoderKL VAE Implemented)*
+## Phase 3 — First-Class Diffusion Architectures & Samplers *(SD1.5/SDXL UNet + VAE + End-to-End txt2img Implemented)*
 - **VAE Decoders *(Implemented)***: `TaesdDecoder` (fast 8x preview) and `AutoencoderKlDecoder` (SDXL / SD1.5 standalone or `first_stage_model.*` with feathered spatial tiling for low-RAM `1024x1024` CPU decoding).
+- **SD1.5 & SDXL UNet Engine *(Implemented)***: Unified dynamic `UnetDenoiser` (`input_blocks`, `middle_block`, `output_blocks`, `time_embed`, SDXL `label_emb` micro-conditioning, `SpatialTransformer` self/cross FlashAttention + GEGLU, Winograd 3x3 ResBlocks) + zero-dep clean-room PNG writer + `haven-diff-cli --txt2img`.
 - **DiffusionForge Native DiT + VAE (Target 0 — Sovereign Loop)**: Native loader and inference runner for `DiffusionForge`'s from-scratch `VAE -> DiT` GGUF models, proving full end-to-end Barrer Software train-to-infer parity.
-- **SDXL Engine (Primary Target 1)**: Full UNet (`down_blocks`, `mid_block`, `up_blocks`, timestep/add_embeds, cross-attention) + AutoencoderKL (tiled GroupNorm VAE decoder + TAESD fast latent preview).
 - **Flux / Rectified Flow DiT (Primary Target 2)**: Dual-stream & single-stream MMDiT blocks with 2D axial RoPE and flow-matching ODE solver (`Euler`, `Heun`).
 - **Pipelines & LoRA**: `txt2img`, `img2img`, inpainting mask blend, and live non-destructive **LoRA delta merging**.
 - **Native Haven Capabilities**: Built-in `RegionalPredictor` (disjoint spatial sub-tile isolation + proportional global polish), native **HAVENMEM v2 / Visual HMB** (136B header / 84B record / 128-dim vector compatible with `haven-cpp` & Ash), and C++ tiled ESRGAN (`x2`/`x4`) upscaler + de-halo post-filter.
