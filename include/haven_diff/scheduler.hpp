@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace haven_diff {
+
+enum class SamplerKind : uint8_t {
+    Euler = 0,
+    Lcm = 1,
+    RectifiedFlow = 2,
+};
+
+struct SchedulerStep {
+    double timestep = 0.0;
+    double sigma = 0.0;
+    double sigma_next = 0.0;
+    double alpha_bar = 1.0;
+};
+
+class DeterministicRng {
+public:
+    explicit DeterministicRng(uint64_t seed) noexcept;
+    uint64_t next_u64() noexcept;
+    double next_uniform01() noexcept;
+    void fill_normal_f32(float* dst, size_t count) noexcept;
+
+private:
+    uint64_t state_;
+};
+
+class NoiseScheduler {
+public:
+    NoiseScheduler(SamplerKind kind, int steps, float flow_shift = 3.0f);
+
+    SamplerKind kind() const noexcept { return kind_; }
+    int steps() const noexcept { return static_cast<int>(schedule_.size()); }
+    const std::vector<SchedulerStep>& schedule() const noexcept { return schedule_; }
+
+    /// Applies one denoising update step in-place: latent[i] -> latent_next[i].
+    void step(int step_index,
+              const float* model_output,
+              float* latent,
+              size_t count,
+              DeterministicRng* rng = nullptr) const noexcept;
+
+private:
+    SamplerKind kind_;
+    std::vector<SchedulerStep> schedule_;
+};
+
+} // namespace haven_diff
