@@ -140,6 +140,8 @@ void rms_norm_f32(float* x,
 
 void silu_inplace_f32(float* x, size_t count) noexcept;
 void gelu_inplace_f32(float* x, size_t count, bool approx_tanh = true) noexcept;
+void quick_gelu_inplace_f32(float* x, size_t count) noexcept;
+void relu_inplace_f32(float* x, size_t count) noexcept;
 
 /// Gated GELU: input [rows, 2 * hidden] -> out[r, j] = in[r, j] * gelu(in[r, j + hidden]).
 void geglu_f32(const float* input, float* output, size_t rows, size_t hidden, bool approx_tanh = true) noexcept;

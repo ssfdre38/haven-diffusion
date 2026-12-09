@@ -1184,11 +1184,11 @@ void flash_attention_f32(const float* Q,
         const int q0 = qb * kBr;
         const int q1 = std::min(q0 + kBr, seq_q);
 
-        // Stack-resident accumulator for standard diffusion head dims (<= 256); fallback only if larger.
-        alignas(64) float stack_acc[256];
+        // Stack-resident accumulator for standard diffusion & VAE head dims (<= 512); fallback only if larger.
+        alignas(64) float stack_acc[512];
         std::vector<float> heap_acc;
         float* acc = stack_acc;
-        if (head_dim > 256) {
+        if (head_dim > 512) {
             heap_acc.resize(static_cast<size_t>(head_dim));
             acc = heap_acc.data();
         }
@@ -1423,6 +1423,19 @@ inline float gelu_scalar(float v, bool approx_tanh) noexcept {
 void gelu_inplace_f32(float* x, size_t count, bool approx_tanh) noexcept {
     for (size_t i = 0; i < count; ++i) {
         x[i] = gelu_scalar(x[i], approx_tanh);
+    }
+}
+
+void quick_gelu_inplace_f32(float* x, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        const float v = x[i];
+        x[i] = v / (1.0f + std::exp(-1.702f * v));
+    }
+}
+
+void relu_inplace_f32(float* x, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        if (x[i] < 0.0f) x[i] = 0.0f;
     }
 }
 

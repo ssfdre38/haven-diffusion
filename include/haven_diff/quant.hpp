@@ -55,6 +55,9 @@ static_assert(sizeof(BlockIQ4_XS) == 136, "BlockIQ4_XS must be 136 bytes");
 // Row dequantization (row_elems must be a multiple of the dtype's block size)
 bool dequantize_row(DType dtype, const uint8_t* src, float* dst, size_t row_elems) noexcept;
 
+/// Dequantizes any 1D/ND TensorView (F32/F16/BF16/FP8/quantized) row-by-row into contiguous F32 dst.
+bool dequantize_tensor(const TensorView& tv, float* dst, size_t dst_elems) noexcept;
+
 // Row quantization helpers (for parity tests and offline baking)
 bool quantize_row(DType dtype, const float* src, uint8_t* dst, size_t row_elems) noexcept;
 

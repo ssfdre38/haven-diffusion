@@ -139,6 +139,14 @@ public:
         compute::gelu_inplace_f32(x, count, approx_tanh);
     }
 
+    void quick_gelu_inplace(float* x, size_t count) noexcept override {
+        compute::quick_gelu_inplace_f32(x, count);
+    }
+
+    void relu_inplace(float* x, size_t count) noexcept override {
+        compute::relu_inplace_f32(x, count);
+    }
+
     void geglu(const float* input, float* output, size_t rows, size_t hidden, bool approx_tanh) noexcept override {
         compute::geglu_f32(input, output, rows, hidden, approx_tanh);
     }

@@ -90,6 +90,8 @@ public:
 
     virtual void silu_inplace(float* x, size_t count) noexcept = 0;
     virtual void gelu_inplace(float* x, size_t count, bool approx_tanh = true) noexcept = 0;
+    virtual void quick_gelu_inplace(float* x, size_t count) noexcept = 0;
+    virtual void relu_inplace(float* x, size_t count) noexcept = 0;
     virtual void geglu(const float* input, float* output, size_t rows, size_t hidden, bool approx_tanh = true) noexcept = 0;
     virtual void upsample_nearest2x(const float* input, float* output, int channels, int height, int width) noexcept = 0;
     virtual void rope_2d(float* x, int num_heads, int height, int width, int head_dim, float theta = 10000.0f) noexcept = 0;

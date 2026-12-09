@@ -685,17 +685,30 @@ void add_bias_row(float* output, const TensorView& bias, size_t M, size_t N) noe
             float* row = output + m * N;
             for (size_t n = 0; n < N; ++n) row[n] += b[n];
         }
-    } else if (bias.dtype == DType::F16) {
+        return;
+    }
+    if (bias.dtype == DType::F16) {
         const uint16_t* b = bias.as<uint16_t>();
         for (size_t m = 0; m < M; ++m) {
             float* row = output + m * N;
             for (size_t n = 0; n < N; ++n) row[n] += compute::f16_to_f32(b[n]);
         }
-    } else if (bias.dtype == DType::BF16) {
+        return;
+    }
+    if (bias.dtype == DType::BF16) {
         const uint16_t* b = bias.as<uint16_t>();
         for (size_t m = 0; m < M; ++m) {
             float* row = output + m * N;
             for (size_t n = 0; n < N; ++n) row[n] += compute::bf16_to_f32(b[n]);
+        }
+        return;
+    }
+    // Quantized 1D bias fallback (e.g., Q4_K / Q8_0 biases found in real GGUF checkpoints)
+    alignas(64) float stack_bias[8192];
+    if (N <= 8192 && dequantize_row(bias.dtype, bias.data, stack_bias, N)) {
+        for (size_t m = 0; m < M; ++m) {
+            float* row = output + m * N;
+            for (size_t n = 0; n < N; ++n) row[n] += stack_bias[n];
         }
     }
 }
@@ -742,6 +755,33 @@ bool dequantize_row(DType dtype, const uint8_t* src, float* dst, size_t row_elem
         default:
             return false;
     }
+}
+
+bool dequantize_tensor(const TensorView& tv, float* dst, size_t dst_elems) noexcept {
+    if (!tv.valid() || !dst) return false;
+    const size_t total = static_cast<size_t>(tv.numel());
+    if (total == 0 || total > dst_elems) return false;
+    if (!dtype_is_quantized(tv.dtype)) {
+        return dequantize_row(tv.dtype, tv.data, dst, total);
+    }
+    const size_t blk_el = dtype_block_elements(tv.dtype);
+    const size_t blk_sz = dtype_block_bytes(tv.dtype);
+    if (blk_el == 0 || blk_sz == 0) return false;
+
+    const size_t inner = tv.shape.dims.empty() ? 1u : static_cast<size_t>(tv.shape.dims.back());
+    if (inner == 0 || (inner % blk_el) != 0) {
+        // Fallback flat dequant if inner isn't block-aligned but total is
+        return (total % blk_el) == 0 && dequantize_row(tv.dtype, tv.data, dst, total);
+    }
+    const size_t rows = total / inner;
+    const size_t row_bytes = (inner / blk_el) * blk_sz;
+    if (rows * row_bytes > tv.byte_size) return false;
+    for (size_t r = 0; r < rows; ++r) {
+        if (!dequantize_row(tv.dtype, tv.data + r * row_bytes, dst + r * inner, inner)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool quantize_row(DType dtype, const float* src, uint8_t* dst, size_t row_elems) noexcept {

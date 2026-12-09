@@ -19,12 +19,13 @@ Sovereign, zero-dependency ISO C++20 diffusion engine by **Barrer Software (`ssf
 - **Diffusion/DiT Ops**: OpenMP + AVX2 `group_norm_f32` (fused SiLU), `layer_norm_f32`, `rms_norm_f32`, `gelu_inplace_f32`, `geglu_f32`, `upsample_nearest2x_nchw_f32`, and 2D axial `apply_rope_2d_f32`.
 - **Native Quantized Dequant-GEMM & Backend Boundary**: Clean-room fused AVX2+FMA kernels (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS` with `PSHUFB` codebook lookup) + unified `linear_f32` dispatcher + pluggable `IDiffBackend` boundary ready for future CUDA and Cloud TPU PJRT `libtpu.so` StableHLO backends (`HAVEN_ENABLE_TPU`).
 
-## Phase 2 — Tokenizers & Conditioning Encoders
-- **CLIP BPE Tokenizer + Transformer**: Pure C++ CLIP-ViT-L/14 and OpenCLIP-ViT-bigG/14 encoders (`hidden_states`, `pooled_output`, weight/emphasis `(token:1.2)` parsing).
-- **T5-XXL SentencePiece + Embedder**: Clean SentencePiece encoder for Flux/SD3 flow models with optional quantized/mmap storage so embeddings stay fast on 6-core workstation CPUs.
+## Phase 2 — Tokenizers & Conditioning Encoders *(CLIP BPE + CLIP-L / OpenCLIP-bigG Implemented)*
+- **CLIP BPE Tokenizer + Transformer**: Pure C++ byte-level CLIP BPE tokenizer (`parse_weighted_prompt` supporting `(token:1.2)`, `((emphasis))`, `[de-emphasis]`, escaped literals) + `ClipTextModel` / `ClipConditioningEncoder` supporting CLIP-ViT-L/14 (`QuickGELU`), OpenCLIP-ViT-bigG/14 (`GELU` + fused QKV + `text_projection`), and SDXL dual-concat `[77, 2048]` + `[1, 1280]` pooled straight off mmap'd Safetensors & quantized GGUFs.
+- **T5-XXL SentencePiece + Embedder**: Clean SentencePiece encoder for Flux/SD3 flow models with optional quantized/mmap storage so embeddings stay fast on 6-core workstation CPUs *(Next)*.
 - **Clean CFG + Aspect Discipline**: Proper guidance scaling (`cfg`, negative embedding normalization, and native-bucket AutoCap constraints so SDXL/Flux never stretch into multi-limb artifacts).
 
-## Phase 3 — First-Class Diffusion Architectures & Samplers
+## Phase 3 — First-Class Diffusion Architectures & Samplers *(TAESD & Tiled AutoencoderKL VAE Implemented)*
+- **VAE Decoders *(Implemented)***: `TaesdDecoder` (fast 8x preview) and `AutoencoderKlDecoder` (SDXL / SD1.5 standalone or `first_stage_model.*` with feathered spatial tiling for low-RAM `1024x1024` CPU decoding).
 - **DiffusionForge Native DiT + VAE (Target 0 — Sovereign Loop)**: Native loader and inference runner for `DiffusionForge`'s from-scratch `VAE -> DiT` GGUF models, proving full end-to-end Barrer Software train-to-infer parity.
 - **SDXL Engine (Primary Target 1)**: Full UNet (`down_blocks`, `mid_block`, `up_blocks`, timestep/add_embeds, cross-attention) + AutoencoderKL (tiled GroupNorm VAE decoder + TAESD fast latent preview).
 - **Flux / Rectified Flow DiT (Primary Target 2)**: Dual-stream & single-stream MMDiT blocks with 2D axial RoPE and flow-matching ODE solver (`Euler`, `Heun`).

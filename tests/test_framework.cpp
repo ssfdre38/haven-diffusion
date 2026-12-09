@@ -1,10 +1,13 @@
 #include "haven_diff/arena.hpp"
 #include "haven_diff/backend.hpp"
+#include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
 #include "haven_diff/tensor.hpp"
+#include "haven_diff/tokenizer.hpp"
+#include "haven_diff/vae.hpp"
 #include "haven_diff/weights.hpp"
 
 #include <algorithm>
@@ -779,6 +782,342 @@ void test_schedulers_cfg_and_pipeline() {
     }
 }
 
+// ============================================================================
+// Helper: In-Memory Safetensors Writer for Synthetic Model Parity Tests
+// ============================================================================
+struct MiniSafetensorsBuilder {
+    struct Rec {
+        std::string name;
+        std::vector<int64_t> shape;
+        std::vector<float> data;
+    };
+    std::vector<Rec> recs;
+
+    void add_f32(std::string name, std::vector<int64_t> shape, std::vector<float> data) {
+        recs.push_back(Rec{std::move(name), std::move(shape), std::move(data)});
+    }
+
+    void add_filled(std::string name, std::vector<int64_t> shape, float val) {
+        size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        add_f32(std::move(name), std::move(shape), std::vector<float>(n, val));
+    }
+
+    void add_normal(std::string name, std::vector<int64_t> shape, haven_diff::DeterministicRng& rng, float scale = 0.05f) {
+        size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        std::vector<float> v(n);
+        rng.fill_normal_f32(v.data(), n);
+        for (float& x : v) x *= scale;
+        add_f32(std::move(name), std::move(shape), std::move(v));
+    }
+
+    void write_to(const std::filesystem::path& path) const {
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < recs.size(); ++i) {
+            if (i) hdr += ",";
+            const size_t bytes = recs[i].data.size() * sizeof(float);
+            hdr += "\"" + recs[i].name + "\":{\"dtype\":\"F32\",\"shape\":[";
+            for (size_t j = 0; j < recs[i].shape.size(); ++j) {
+                if (j) hdr += ",";
+                hdr += std::to_string(recs[i].shape[j]);
+            }
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+            off += bytes;
+        }
+        hdr += "}";
+        const uint64_t hlen = static_cast<uint64_t>(hdr.size());
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& r : recs) {
+            f.write(reinterpret_cast<const char*>(r.data.data()), static_cast<std::streamsize>(r.data.size() * sizeof(float)));
+        }
+    }
+};
+
+// ============================================================================
+// 11. CLIP BPE Tokenizer & Prompt Emphasis Parser
+// ============================================================================
+void test_clip_bpe_and_emphasis() {
+    const auto segs = haven_diff::parse_weighted_prompt("a (cyberpunk:1.35) ((neon)) [blurry] \\(literal\\)");
+    check(segs.size() == 7, "Unexpected parsed weighted segment count");
+    check(near(segs[0].weight, 1.0f), "Base segment weight should be 1.0");
+    check(segs[1].text == "cyberpunk" && near(segs[1].weight, 1.35f, 1e-4f), "Explicit (word:1.35) weight mismatch");
+    check(segs[2].text == " " && near(segs[2].weight, 1.0f, 1e-4f), "Inter-group space should have weight 1.0");
+
+    bool saw_neon = false, saw_blurry = false, saw_literal = false;
+    for (const auto& s : segs) {
+        if (s.text == "neon") {
+            check(near(s.weight, 1.21f, 1e-3f), "Double-paren ((neon)) weight should be 1.21");
+            saw_neon = true;
+        }
+        if (s.text == "blurry") {
+            check(near(s.weight, 1.0f / 1.1f, 1e-3f), "Bracket [blurry] weight should be 1/1.1");
+            saw_blurry = true;
+        }
+        if (s.text.find("(literal)") != std::string::npos) {
+            check(near(s.weight, 1.0f, 1e-4f), "Escaped literal parens should keep weight 1.0");
+            saw_literal = true;
+        }
+    }
+    check(saw_neon && saw_blurry && saw_literal, "Missing expected weighted prompt segments");
+
+    // BPE merge rank priority test
+    haven_diff::ClipBpeTokenizer tok;
+    tok.load_from_merges({
+        {"c", "a"},
+        {"ca", "t</w>"},
+        {"d", "o"},
+        {"do", "g</w>"}
+    });
+    const auto cat_ids = tok.encode_raw("Cat");
+    const auto dog_ids = tok.encode_raw("dog");
+    check(cat_ids.size() == 1 && dog_ids.size() == 1 && cat_ids[0] != dog_ids[0],
+          "BPE merge should collapse 'cat' and 'dog' into single distinct tokens");
+
+    // CLIP-L pads with EOS, OpenCLIP pads with 0
+    const auto cl_chunks = tok.encode_weighted("(cat:1.4) dog", 8, -1);
+    const auto oc_chunks = tok.encode_weighted("(cat:1.4) dog", 8, 0);
+    check(cl_chunks.size() == 1 && cl_chunks[0].ids.size() == 8, "Chunk length mismatch");
+    check(cl_chunks[0].ids[0] == tok.bos_token_id() && cl_chunks[0].ids[3] == tok.eos_token_id(),
+          "BOS/EOS framing mismatch");
+    check(cl_chunks[0].ids[7] == tok.eos_token_id(), "CLIP-L trailing pad must be EOS");
+    check(oc_chunks[0].ids[7] == 0, "OpenCLIP trailing pad must be 0");
+    check(near(cl_chunks[0].weights[1], 1.4f, 1e-4f) && near(cl_chunks[0].weights[2], 1.0f, 1e-4f),
+          "Per-token prompt weight alignment mismatch");
+}
+
+// ============================================================================
+// 12. CLIP-L, OpenCLIP-bigG & SDXL Dual-CLIP Forward + Causal Invariance
+// ============================================================================
+void test_clip_l_and_openclip_dual() {
+    haven_diff::DeterministicRng rng(5150);
+    constexpr int V = 600;
+    constexpr int S = 16;
+    constexpr int D = 64; // 1 head of 64
+    constexpr int MLP = 128;
+
+    MiniSafetensorsBuilder sb;
+    // Build mini SDXL Dual-CLIP checkpoint: embedders.0 (CLIP-L) + embedders.1 (OpenCLIP-bigG)
+    const std::string p0 = "conditioner.embedders.0.transformer.text_model.";
+    sb.add_normal(p0 + "embeddings.token_embedding.weight", {V, D}, rng);
+    sb.add_normal(p0 + "embeddings.position_embedding.weight", {S, D}, rng);
+    for (int l = 0; l < 2; ++l) {
+        const std::string lp = p0 + "encoder.layers." + std::to_string(l) + ".";
+        sb.add_filled(lp + "layer_norm1.weight", {D}, 1.0f);
+        sb.add_filled(lp + "layer_norm1.bias", {D}, 0.0f);
+        sb.add_normal(lp + "self_attn.q_proj.weight", {D, D}, rng);
+        sb.add_filled(lp + "self_attn.q_proj.bias", {D}, 0.0f);
+        sb.add_normal(lp + "self_attn.k_proj.weight", {D, D}, rng);
+        sb.add_filled(lp + "self_attn.k_proj.bias", {D}, 0.0f);
+        sb.add_normal(lp + "self_attn.v_proj.weight", {D, D}, rng);
+        sb.add_filled(lp + "self_attn.v_proj.bias", {D}, 0.0f);
+        sb.add_normal(lp + "self_attn.out_proj.weight", {D, D}, rng);
+        sb.add_filled(lp + "self_attn.out_proj.bias", {D}, 0.0f);
+        sb.add_filled(lp + "layer_norm2.weight", {D}, 1.0f);
+        sb.add_filled(lp + "layer_norm2.bias", {D}, 0.0f);
+        sb.add_normal(lp + "mlp.fc1.weight", {MLP, D}, rng);
+        sb.add_filled(lp + "mlp.fc1.bias", {MLP}, 0.0f);
+        sb.add_normal(lp + "mlp.fc2.weight", {D, MLP}, rng);
+        sb.add_filled(lp + "mlp.fc2.bias", {D}, 0.0f);
+    }
+    sb.add_filled(p0 + "final_layer_norm.weight", {D}, 1.0f);
+    sb.add_filled(p0 + "final_layer_norm.bias", {D}, 0.0f);
+
+    const std::string p1 = "conditioner.embedders.1.model.";
+    sb.add_normal(p1 + "token_embedding.weight", {V, D}, rng);
+    sb.add_normal(p1 + "positional_embedding", {S, D}, rng);
+    for (int l = 0; l < 2; ++l) {
+        const std::string lp = p1 + "transformer.resblocks." + std::to_string(l) + ".";
+        sb.add_filled(lp + "ln_1.weight", {D}, 1.0f);
+        sb.add_filled(lp + "ln_1.bias", {D}, 0.0f);
+        sb.add_normal(lp + "attn.in_proj_weight", {3 * D, D}, rng);
+        sb.add_filled(lp + "attn.in_proj_bias", {3 * D}, 0.0f);
+        sb.add_normal(lp + "attn.out_proj.weight", {D, D}, rng);
+        sb.add_filled(lp + "attn.out_proj.bias", {D}, 0.0f);
+        sb.add_filled(lp + "ln_2.weight", {D}, 1.0f);
+        sb.add_filled(lp + "ln_2.bias", {D}, 0.0f);
+        sb.add_normal(lp + "mlp.c_fc.weight", {MLP, D}, rng);
+        sb.add_filled(lp + "mlp.c_fc.bias", {MLP}, 0.0f);
+        sb.add_normal(lp + "mlp.c_proj.weight", {D, MLP}, rng);
+        sb.add_filled(lp + "mlp.c_proj.bias", {D}, 0.0f);
+    }
+    sb.add_filled(p1 + "ln_final.weight", {D}, 1.0f);
+    sb.add_filled(p1 + "ln_final.bias", {D}, 0.0f);
+    sb.add_normal(p1 + "text_projection", {D, D}, rng);
+
+    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_dual_clip.safetensors";
+    sb.write_to(tmp);
+
+    std::string err;
+    auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+    check(ar != nullptr, err.c_str());
+
+    auto backend = haven_diff::create_cpu_backend();
+    auto tok = std::make_shared<haven_diff::ClipBpeTokenizer>();
+    auto enc = haven_diff::ClipConditioningEncoder::create_from_archive(*ar, *backend, tok, err);
+    check(enc != nullptr && enc->is_sdxl_dual() && enc->output_dim() == 2 * D, "SDXL dual CLIP init failed");
+
+    haven_diff::Conditioning cond1, cond2;
+    check(enc->encode("hello world", cond1, err), err.c_str());
+    check(enc->encode("hello galaxy", cond2, err), err.c_str());
+    check(cond1.context.shape().dims == std::vector<int64_t>({S, 2 * D}), "Dual-CLIP context shape mismatch");
+    check(cond1.pooled.shape().dims == std::vector<int64_t>({1, D}), "Dual-CLIP pooled shape mismatch");
+
+    // Causal invariance check: BOS (pos 0) and first word prefix "hello" share identical leading tokens,
+    // so token 0 hidden state MUST be bit-nearly identical despite differing later tokens!
+    const float* c1 = cond1.context.f32_data();
+    const float* c2 = cond2.context.f32_data();
+    for (int d = 0; d < 2 * D; ++d) {
+        check(near(c1[d], c2[d], 1e-5f), "Causal attention invariance violated on prefix token 0");
+    }
+    // Pooled embeddings MUST differ because "world" != "galaxy"
+    double pooled_diff = 0.0;
+    for (int d = 0; d < D; ++d) pooled_diff += std::fabs(cond1.pooled.f32_data()[d] - cond2.pooled.f32_data()[d]);
+    check(pooled_diff > 1e-4, "Pooled embeddings should differ for different prompts");
+
+    enc.reset();
+    ar.reset();
+    std::filesystem::remove(tmp);
+}
+
+// ============================================================================
+// 13. TAESD & AutoencoderKL (Untiled + Feathered Tiled) VAE Decoders
+// ============================================================================
+void test_taesd_and_tiled_vae() {
+    haven_diff::DeterministicRng rng(8080);
+    auto backend = haven_diff::create_cpu_backend();
+
+    // 13a. Synthetic mini TAESD (channels=16, 8x upsample: [1,4,4,4] -> 32x32 RGB8)
+    {
+        constexpr int C = 16;
+        MiniSafetensorsBuilder sb;
+        sb.add_normal("1.weight", {C, 4, 3, 3}, rng, 0.1f);
+        sb.add_filled("1.bias", {C}, 0.0f);
+        for (int id : {3, 4, 5, 8, 9, 10, 13, 14, 15, 18}) {
+            const std::string p = std::to_string(id) + ".conv.";
+            sb.add_normal(p + "0.weight", {C, C, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + "0.bias", {C}, 0.0f);
+            sb.add_normal(p + "2.weight", {C, C, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + "2.bias", {C}, 0.0f);
+            sb.add_normal(p + "4.weight", {C, C, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + "4.bias", {C}, 0.0f);
+        }
+        for (int id : {7, 12, 17}) {
+            sb.add_normal(std::to_string(id) + ".weight", {C, C, 3, 3}, rng, 0.05f);
+        }
+        sb.add_normal("19.weight", {3, C, 3, 3}, rng, 0.1f);
+        sb.add_filled("19.bias", {3}, 0.5f);
+
+        const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_taesd.safetensors";
+        sb.write_to(tmp);
+
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+        auto dec = haven_diff::TaesdDecoder::create_auto(*ar, *backend, err);
+        check(dec != nullptr, err.c_str());
+
+        haven_diff::TensorBuffer lat(haven_diff::DType::F32, {1, 4, 4, 4});
+        rng.fill_normal_f32(lat.f32_data(), static_cast<size_t>(lat.shape().numel()));
+
+        haven_diff::ImageRgb8 img;
+        check(dec->decode(lat, img, err), err.c_str());
+        check(img.valid() && img.width == 32 && img.height == 32, "TAESD 8x output dimensions wrong");
+
+        dec.reset();
+        ar.reset();
+        std::filesystem::remove(tmp);
+    }
+
+    // 13b. Synthetic mini AutoencoderKL (2 up levels -> 2x upsample; verifies untiled + tiled execution)
+    {
+        constexpr int C_mid = 32;
+        constexpr int C_low = 16;
+        MiniSafetensorsBuilder sb;
+        sb.add_normal("post_quant_conv.weight", {4, 4, 1, 1}, rng, 0.2f);
+        sb.add_filled("post_quant_conv.bias", {4}, 0.0f);
+        sb.add_normal("decoder.conv_in.weight", {C_mid, 4, 3, 3}, rng, 0.1f);
+        sb.add_filled("decoder.conv_in.bias", {C_mid}, 0.0f);
+
+        auto add_resnet = [&](const std::string& p, int ci, int co) {
+            sb.add_filled(p + ".norm1.weight", {ci}, 1.0f);
+            sb.add_filled(p + ".norm1.bias", {ci}, 0.0f);
+            sb.add_normal(p + ".conv1.weight", {co, ci, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + ".conv1.bias", {co}, 0.0f);
+            sb.add_filled(p + ".norm2.weight", {co}, 1.0f);
+            sb.add_filled(p + ".norm2.bias", {co}, 0.0f);
+            sb.add_normal(p + ".conv2.weight", {co, co, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + ".conv2.bias", {co}, 0.0f);
+            if (ci != co) {
+                sb.add_normal(p + ".nin_shortcut.weight", {co, ci, 1, 1}, rng, 0.1f);
+                sb.add_filled(p + ".nin_shortcut.bias", {co}, 0.0f);
+            }
+        };
+
+        add_resnet("decoder.mid.block_1", C_mid, C_mid);
+        sb.add_filled("decoder.mid.attn_1.norm.weight", {C_mid}, 1.0f);
+        sb.add_filled("decoder.mid.attn_1.norm.bias", {C_mid}, 0.0f);
+        sb.add_normal("decoder.mid.attn_1.q.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("decoder.mid.attn_1.q.bias", {C_mid}, 0.0f);
+        sb.add_normal("decoder.mid.attn_1.k.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("decoder.mid.attn_1.k.bias", {C_mid}, 0.0f);
+        sb.add_normal("decoder.mid.attn_1.v.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("decoder.mid.attn_1.v.bias", {C_mid}, 0.0f);
+        sb.add_normal("decoder.mid.attn_1.proj_out.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("decoder.mid.attn_1.proj_out.bias", {C_mid}, 0.0f);
+        add_resnet("decoder.mid.block_2", C_mid, C_mid);
+
+        // up.1 (with upsample 2x) -> up.0 (channel reduction C_mid -> C_low, no upsample)
+        add_resnet("decoder.up.1.block.0", C_mid, C_mid);
+        sb.add_normal("decoder.up.1.upsample.conv.weight", {C_mid, C_mid, 3, 3}, rng, 0.05f);
+        sb.add_filled("decoder.up.1.upsample.conv.bias", {C_mid}, 0.0f);
+        add_resnet("decoder.up.0.block.0", C_mid, C_low);
+
+        sb.add_filled("decoder.norm_out.weight", {C_low}, 1.0f);
+        sb.add_filled("decoder.norm_out.bias", {C_low}, 0.0f);
+        sb.add_normal("decoder.conv_out.weight", {3, C_low, 3, 3}, rng, 0.1f);
+        sb.add_filled("decoder.conv_out.bias", {3}, 0.0f);
+
+        const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_vae_kl.safetensors";
+        sb.write_to(tmp);
+
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+
+        haven_diff::TensorBuffer lat(haven_diff::DType::F32, {1, 4, 12, 12});
+        rng.fill_normal_f32(lat.f32_data(), static_cast<size_t>(lat.shape().numel()));
+
+        haven_diff::VaeDecodeOptions untiled_opts{0.13025f, 0, 0};
+        auto dec = haven_diff::AutoencoderKlDecoder::create_auto(*ar, *backend, err, untiled_opts);
+        check(dec != nullptr, err.c_str());
+
+        haven_diff::TensorBuffer rgb_untiled, rgb_tiled;
+        check(dec->decode_to_f32(lat, rgb_untiled, err), err.c_str());
+        check(rgb_untiled.shape().dims == std::vector<int64_t>({1, 3, 24, 24}), "Untiled VAE output shape mismatch");
+
+        dec->set_options(haven_diff::VaeDecodeOptions{0.13025f, 8, 2});
+        check(dec->decode_to_f32(lat, rgb_tiled, err), err.c_str());
+        check(rgb_tiled.shape().dims == std::vector<int64_t>({1, 3, 24, 24}), "Tiled VAE output shape mismatch");
+
+        for (size_t i = 0; i < static_cast<size_t>(rgb_tiled.shape().numel()); ++i) {
+            const float v = rgb_tiled.f32_data()[i];
+            check(std::isfinite(v) && v >= 0.0f && v <= 1.0f, "Tiled VAE produced out-of-range/NaN pixel");
+        }
+
+        haven_diff::ImageRgb8 img;
+        check(dec->decode(lat, img, err), err.c_str());
+        check(img.valid() && img.width == 24 && img.height == 24, "VAE RGB8 decode mismatch");
+
+        dec.reset();
+        ar.reset();
+        std::filesystem::remove(tmp);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -793,7 +1132,10 @@ int main() {
         test_backend_dispatch();
         test_safetensors_and_gguf_mmap();
         test_schedulers_cfg_and_pipeline();
-        std::cout << "ALL 10 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0/1 TESTS PASSED (AVX2="
+        test_clip_bpe_and_emphasis();
+        test_clip_l_and_openclip_dual();
+        test_taesd_and_tiled_vae();
+        std::cout << "ALL 13 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3A TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

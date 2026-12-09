@@ -1,12 +1,17 @@
 #include "haven_diff/arena.hpp"
 #include "haven_diff/backend.hpp"
+#include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
+#include "haven_diff/tokenizer.hpp"
+#include "haven_diff/vae.hpp"
 #include "haven_diff/weights.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -35,6 +40,36 @@ void print_shape(const std::vector<int64_t>& shape, bool is_scalar) {
     std::cout << "]";
 }
 
+struct TensorStats {
+    double l2 = 0.0;
+    double mean = 0.0;
+    float mn = 0.0f;
+    float mx = 0.0f;
+    size_t non_finite = 0;
+};
+
+TensorStats compute_stats(const float* p, size_t n) {
+    TensorStats st{};
+    if (!p || n == 0) return st;
+    st.mn = p[0];
+    st.mx = p[0];
+    double sum = 0.0, sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = p[i];
+        if (!std::isfinite(v)) {
+            ++st.non_finite;
+            continue;
+        }
+        sum += v;
+        sq += static_cast<double>(v) * v;
+        if (v < st.mn) st.mn = v;
+        if (v > st.mx) st.mx = v;
+    }
+    st.mean = sum / static_cast<double>(n);
+    st.l2 = std::sqrt(sq);
+    return st;
+}
+
 int run_benchmarks() {
     using Clock = std::chrono::steady_clock;
     auto ms_since = [](Clock::time_point t0) {
@@ -42,25 +77,24 @@ int run_benchmarks() {
     };
 
     auto backend = haven_diff::create_cpu_backend();
-    std::cout << "haven-diff-cli 0.2.0 Phase 1 Compute Benchmarks | Backend=" << backend->name() << "\n";
+    std::cout << "haven-diff-cli 0.3.0 Phase 1 Compute Benchmarks | Backend=" << backend->name() << "\n";
     std::cout << std::fixed << std::setprecision(2);
 
     haven_diff::DeterministicRng rng(2026);
 
-    // 1. Blocked F32 GEMM (512 x 1024 x 1024)
+    // 1. Blocked F32 / F16 / BF16 / Quantized GEMM
     {
         constexpr size_t M = 512, N = 1024, K = 1024;
         std::vector<float> A(M * K), B(N * K), C(M * N);
         rng.fill_normal_f32(A.data(), A.size());
         rng.fill_normal_f32(B.data(), B.size());
-        haven_diff::compute::matmul_f32(A.data(), B.data(), C.data(), M, N, K, true); // warmup
+        haven_diff::compute::matmul_f32(A.data(), B.data(), C.data(), M, N, K, true);
         const auto t0 = Clock::now();
         haven_diff::compute::matmul_f32(A.data(), B.data(), C.data(), M, N, K, true);
         const double ms = ms_since(t0);
-        const double gflops = (2.0 * M * N * K) / (ms * 1e6);
-        std::cout << "  GEMM F32  [512x1024x1024, BT] : " << std::setw(7) << ms << " ms  (" << gflops << " GFLOP/s)\n";
+        std::cout << "  GEMM F32  [512x1024x1024, BT] : " << std::setw(7) << ms << " ms  ("
+                  << (2.0 * M * N * K) / (ms * 1e6) << " GFLOP/s)\n";
 
-        // Mixed F16 & BF16
         std::vector<uint16_t> Bf16(N * K), Bbf16(N * K);
         for (size_t i = 0; i < B.size(); ++i) {
             Bf16[i] = haven_diff::compute::f32_to_f16(B[i]);
@@ -78,7 +112,6 @@ int run_benchmarks() {
         std::cout << "  GEMM BF16 [512x1024x1024, BT] : " << std::setw(7) << ms_bf16 << " ms  ("
                   << (2.0 * M * N * K) / (ms_bf16 * 1e6) << " GFLOP/s)\n";
 
-        // Quantized GEMM (M=128, N=1024, K=1024)
         constexpr size_t QM = 128;
         for (auto dt : {haven_diff::DType::Q8_0, haven_diff::DType::Q4_K, haven_diff::DType::Q6_K, haven_diff::DType::IQ4_XS}) {
             const size_t row_bytes = haven_diff::dtype_storage_bytes(dt, K);
@@ -89,13 +122,13 @@ int run_benchmarks() {
             const auto tq = Clock::now();
             haven_diff::quant::matmul_f32_quant(A.data(), dt, Bq.data(), C.data(), QM, N, K);
             const double ms_q = ms_since(tq);
-            const double q_gflops = (2.0 * QM * N * K) / (ms_q * 1e6);
             std::cout << "  GEMM " << std::left << std::setw(6) << haven_diff::dtype_name(dt) << std::right
-                      << "[128x1024x1024]     : " << std::setw(7) << ms_q << " ms  (" << q_gflops << " GFLOP/s)\n";
+                      << "[128x1024x1024]     : " << std::setw(7) << ms_q << " ms  ("
+                      << (2.0 * QM * N * K) / (ms_q * 1e6) << " GFLOP/s)\n";
         }
     }
 
-    // 2. Conv2D 3x3: Tiled im2col vs Winograd F(2x2, 3x3) on SDXL-scale 128ch 64x64
+    // 2. Conv2D 3x3: Tiled im2col vs Winograd F(2x2, 3x3)
     {
         constexpr int C_in = 128, C_out = 128, H = 64, W = 64;
         std::vector<float> in(static_cast<size_t>(C_in) * H * W);
@@ -122,7 +155,7 @@ int run_benchmarks() {
                   << (static_cast<double>(arena.peak_bytes()) / (1024.0 * 1024.0)) << " MB)\n";
     }
 
-    // 3. Tiled Online FlashAttention-2 (heads=8, seq=1024, head_dim=64 -> SDXL 32x32 self-attn)
+    // 3. Tiled Online FlashAttention-2
     {
         constexpr int H = 8, S = 1024, D = 64;
         std::vector<float> Q(static_cast<size_t>(H) * S * D);
@@ -136,11 +169,145 @@ int run_benchmarks() {
         const auto t0 = Clock::now();
         haven_diff::compute::flash_attention_f32(Q.data(), K.data(), V.data(), O.data(), H, H, S, S, D);
         const double ms_fa = ms_since(t0);
-        const double flops = 4.0 * H * S * S * D;
         std::cout << "  FlashAttn  [H=8, S=1024, D=64]: " << std::setw(7) << ms_fa << " ms  ("
-                  << (flops / (ms_fa * 1e6)) << " GFLOP/s, zero O(N^2) alloc)\n";
+                  << (4.0 * H * S * S * D) / (ms_fa * 1e6) << " GFLOP/s, zero O(N^2) alloc)\n";
     }
 
+    return 0;
+}
+
+int run_encode_clip(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    const std::string model_path = argv[2];
+    const std::string prompt = argv[3];
+    std::string bpe_path;
+    for (int i = 4; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--bpe") bpe_path = argv[++i];
+    }
+
+    std::string err;
+    auto archive = haven_diff::WeightArchive::open(model_path, err);
+    if (!archive) {
+        std::cerr << "Error opening archive: " << err << "\n";
+        return 1;
+    }
+
+    auto tok = std::make_shared<haven_diff::ClipBpeTokenizer>();
+    if (!bpe_path.empty()) {
+        if (!tok->load_from_merges_file(bpe_path, err)) {
+            std::cerr << "Error loading BPE merges: " << err << "\n";
+            return 1;
+        }
+    }
+
+    auto backend = haven_diff::create_cpu_backend();
+    auto encoder = haven_diff::ClipConditioningEncoder::create_from_archive(*archive, *backend, tok, err);
+    if (!encoder) {
+        std::cerr << "Error initializing CLIP encoder: " << err << "\n";
+        return 1;
+    }
+
+    haven_diff::Conditioning cond;
+    const auto t0 = Clock::now();
+    if (!encoder->encode(prompt, cond, err)) {
+        std::cerr << "Error encoding prompt: " << err << "\n";
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    const auto cstats = compute_stats(cond.context.f32_data(), static_cast<size_t>(cond.context.shape().numel()));
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "CLIP Encode (" << (encoder->is_sdxl_dual() ? "SDXL Dual-CLIP" : "Single CLIP") << ")\n"
+              << "  Prompt     : \"" << prompt << "\"\n"
+              << "  Elapsed    : " << ms << " ms\n"
+              << "  Context    : ";
+    print_shape(cond.context.shape().dims, cond.context.shape().scalar);
+    std::cout << " | L2=" << cstats.l2 << " mean=" << cstats.mean
+              << " range=[" << cstats.mn << ", " << cstats.mx << "] non_finite=" << cstats.non_finite << "\n";
+
+    if (cond.pooled.raw_data()) {
+        const auto pstats = compute_stats(cond.pooled.f32_data(), static_cast<size_t>(cond.pooled.shape().numel()));
+        std::cout << "  Pooled     : ";
+        print_shape(cond.pooled.shape().dims, cond.pooled.shape().scalar);
+        std::cout << " | L2=" << pstats.l2 << " mean=" << pstats.mean
+                  << " range=[" << pstats.mn << ", " << pstats.mx << "] non_finite=" << pstats.non_finite << "\n";
+    }
+    return cstats.non_finite == 0 ? 0 : 2;
+}
+
+int run_decode_vae(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    const std::string model_path = argv[2];
+    const std::string out_ppm = argv[3];
+    int lat_h = 16;
+    int lat_w = 16;
+    uint64_t seed = 42;
+    int tile_sz = 64;
+    for (int i = 4; i + 1 < argc; ++i) {
+        const std::string opt = argv[i];
+        if (opt == "--lat-size") {
+            lat_h = lat_w = std::max(2, std::atoi(argv[++i]));
+        } else if (opt == "--seed") {
+            seed = std::strtoull(argv[++i], nullptr, 10);
+        } else if (opt == "--tile") {
+            tile_sz = std::atoi(argv[++i]);
+        }
+    }
+
+    std::string err;
+    auto archive = haven_diff::WeightArchive::open(model_path, err);
+    if (!archive) {
+        std::cerr << "Error opening VAE archive: " << err << "\n";
+        return 1;
+    }
+
+    auto backend = haven_diff::create_cpu_backend();
+    std::unique_ptr<haven_diff::IVaeDecoder> decoder;
+    std::string decoder_kind;
+
+    std::string err_taesd, err_kl;
+    if (auto taesd = haven_diff::TaesdDecoder::create_auto(*archive, *backend, err_taesd)) {
+        decoder = std::move(taesd);
+        decoder_kind = "TAESD";
+    } else {
+        haven_diff::VaeDecodeOptions opts;
+        opts.tile_size = tile_sz;
+        if (auto kl = haven_diff::AutoencoderKlDecoder::create_auto(*archive, *backend, err_kl, opts)) {
+            decoder = std::move(kl);
+            decoder_kind = "AutoencoderKL";
+        }
+    }
+    if (!decoder) {
+        std::cerr << "Error creating VAE decoder (" << err_taesd << "; " << err_kl << ")\n";
+        return 1;
+    }
+
+    haven_diff::TensorBuffer latent(haven_diff::DType::F32, {1, 4, lat_h, lat_w});
+    haven_diff::DeterministicRng rng(seed);
+    rng.fill_normal_f32(latent.f32_data(), static_cast<size_t>(latent.shape().numel()));
+
+    haven_diff::ImageRgb8 img;
+    const auto t0 = Clock::now();
+    if (!decoder->decode(latent, img, err)) {
+        std::cerr << "Error decoding latent: " << err << "\n";
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    if (!haven_diff::save_ppm(out_ppm, img, err)) {
+        std::cerr << "Error saving PPM: " << err << "\n";
+        return 1;
+    }
+
+    double avg_rgb = 0.0;
+    for (uint8_t px : img.pixels) avg_rgb += px;
+    avg_rgb /= std::max<size_t>(1, img.pixels.size());
+
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "VAE Decode (" << decoder_kind << ")\n"
+              << "  Latent     : [1x4x" << lat_h << "x" << lat_w << "]\n"
+              << "  Output     : " << img.width << "x" << img.height << " RGB8 -> " << out_ppm << "\n"
+              << "  Elapsed    : " << ms << " ms | mean_px=" << avg_rgb << "/255\n";
     return 0;
 }
 
@@ -148,24 +315,34 @@ int run_benchmarks() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cout << "haven-diff-cli v0.2.0 (clean-room C++20)\n"
+        std::cout << "haven-diff-cli v0.3.0 (clean-room C++20)\n"
                   << "Usage:\n"
                   << "  haven-diff-cli --version\n"
                   << "  haven-diff-cli --bench\n"
-                  << "  haven-diff-cli --inspect <path-to-safetensors-or-gguf>\n";
+                  << "  haven-diff-cli --inspect <path-to-safetensors-or-gguf>\n"
+                  << "  haven-diff-cli --encode-clip <checkpoint> \"<prompt>\" [--bpe <merges.txt>]\n"
+                  << "  haven-diff-cli --decode-vae <vae-or-checkpoint> <out.ppm> [--lat-size 16] [--seed 42] [--tile 64]\n";
         return 0;
     }
 
     const std::string arg1 = argv[1];
     if (arg1 == "--version") {
         auto backend = haven_diff::create_cpu_backend();
-        std::cout << "haven-diff-cli 0.2.0 | Backend=" << backend->name()
+        std::cout << "haven-diff-cli 0.3.0 | Backend=" << backend->name()
                   << " | AVX2=" << (haven_diff::compute::has_avx2_runtime() ? "yes" : "no") << "\n";
         return 0;
     }
 
     if (arg1 == "--bench") {
         return run_benchmarks();
+    }
+
+    if (arg1 == "--encode-clip" && argc >= 4) {
+        return run_encode_clip(argc, argv);
+    }
+
+    if (arg1 == "--decode-vae" && argc >= 4) {
+        return run_decode_vae(argc, argv);
     }
 
     if (arg1 == "--inspect" && argc >= 3) {
