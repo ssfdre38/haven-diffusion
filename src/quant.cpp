@@ -776,12 +776,17 @@ bool dequantize_tensor(const TensorView& tv, float* dst, size_t dst_elems) noexc
     const size_t rows = total / inner;
     const size_t row_bytes = (inner / blk_el) * blk_sz;
     if (rows * row_bytes > tv.byte_size) return false;
-    for (size_t r = 0; r < rows; ++r) {
-        if (!dequantize_row(tv.dtype, tv.data + r * row_bytes, dst + r * inner, inner)) {
-            return false;
+    bool ok = true;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(total >= 65536 && rows > 1)
+#endif
+    for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
+        if (!dequantize_row(tv.dtype, tv.data + static_cast<size_t>(r) * row_bytes,
+                            dst + static_cast<size_t>(r) * inner, inner)) {
+            ok = false;
         }
     }
-    return true;
+    return ok;
 }
 
 bool quantize_row(DType dtype, const float* src, uint8_t* dst, size_t row_elems) noexcept {

@@ -201,6 +201,25 @@ uint8_t f32_to_f8_e4m3(float f) noexcept {
 }
 
 void convert_f16_to_f32(const uint16_t* src, float* dst, size_t count) noexcept {
+#ifdef _OPENMP
+    if (count >= 65536) {
+        const size_t chunks = (count + 4095u) / 4096u;
+        #pragma omp parallel for schedule(static)
+        for (int64_t ch = 0; ch < static_cast<int64_t>(chunks); ++ch) {
+            const size_t start = static_cast<size_t>(ch) * 4096u;
+            const size_t end = std::min(start + 4096u, count);
+            size_t i = start;
+#if HAVEN_DIFF_USE_F16C
+            for (; i + 8 <= end; i += 8) {
+                const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+                _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h8));
+            }
+#endif
+            for (; i < end; ++i) dst[i] = f16_to_f32(src[i]);
+        }
+        return;
+    }
+#endif
     size_t i = 0;
 #if HAVEN_DIFF_USE_F16C
     for (; i + 8 <= count; i += 8) {
@@ -214,6 +233,26 @@ void convert_f16_to_f32(const uint16_t* src, float* dst, size_t count) noexcept 
 }
 
 void convert_bf16_to_f32(const uint16_t* src, float* dst, size_t count) noexcept {
+#ifdef _OPENMP
+    if (count >= 65536) {
+        const size_t chunks = (count + 4095u) / 4096u;
+        #pragma omp parallel for schedule(static)
+        for (int64_t ch = 0; ch < static_cast<int64_t>(chunks); ++ch) {
+            const size_t start = static_cast<size_t>(ch) * 4096u;
+            const size_t end = std::min(start + 4096u, count);
+            size_t i = start;
+#if defined(__AVX2__)
+            for (; i + 8 <= end; i += 8) {
+                const __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+                const __m256i shifted = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b8), 16);
+                _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(shifted));
+            }
+#endif
+            for (; i < end; ++i) dst[i] = bf16_to_f32(src[i]);
+        }
+        return;
+    }
+#endif
     size_t i = 0;
 #if defined(__AVX2__)
     for (; i + 8 <= count; i += 8) {
@@ -1105,6 +1144,166 @@ void conv2d_3x3_winograd_f32(const float* input,
                 const int oy = static_cast<int>(global_t / static_cast<size_t>(tiles_w)) * 2;
                 const int ox = static_cast<int>(global_t % static_cast<size_t>(tiles_w)) * 2;
 
+                if (oy < h_in) {
+                    if (ox < w_in) out_plane[static_cast<size_t>(oy) * w_in + ox] = y00;
+                    if (ox + 1 < w_in) out_plane[static_cast<size_t>(oy) * w_in + (ox + 1)] = y01;
+                }
+                if (oy + 1 < h_in) {
+                    if (ox < w_in) out_plane[static_cast<size_t>(oy + 1) * w_in + ox] = y10;
+                    if (ox + 1 < w_in) out_plane[static_cast<size_t>(oy + 1) * w_in + (ox + 1)] = y11;
+                }
+            }
+        }
+    }
+}
+
+void conv2d_3x3_winograd_f16w_f32(const float* input,
+                                  const uint16_t* weight_f16,
+                                  const float* bias,
+                                  float* output,
+                                  int c_in,
+                                  int h_in,
+                                  int w_in,
+                                  int c_out,
+                                  ScratchArena* arena) noexcept {
+    if (!input || !weight_f16 || !output || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0) {
+        return;
+    }
+
+    const int tiles_h = (h_in + 1) / 2;
+    const int tiles_w = (w_in + 1) / 2;
+    const size_t total_tiles = static_cast<size_t>(tiles_h) * static_cast<size_t>(tiles_w);
+    const size_t hw = static_cast<size_t>(h_in) * static_cast<size_t>(w_in);
+
+    ScratchArena& ws = arena ? *arena : thread_local_scratch();
+    ScopedScratch scope(ws);
+
+    const size_t u_stride = static_cast<size_t>(c_out) * static_cast<size_t>(c_in);
+    float* U = ws.allocate<float>(16u * u_stride);
+
+    constexpr size_t kTileBatch = 256;
+    const size_t batch_cap = std::min(total_tiles, kTileBatch);
+    const size_t v_stride = batch_cap * static_cast<size_t>(c_in);
+    float* V = ws.allocate<float>(16u * v_stride);
+    const size_t m_stride = static_cast<size_t>(c_out) * batch_cap;
+    float* M_buf = ws.allocate<float>(16u * m_stride);
+
+    if (!U || !V || !M_buf) return;
+
+    // 1. Fused F16 -> Winograd U = G * g * G^T directly in registers (no F32 weight materialization!)
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(c_out * c_in >= 256)
+#endif
+    for (int oc = 0; oc < c_out; ++oc) {
+        for (int ic = 0; ic < c_in; ++ic) {
+            const uint16_t* gw = weight_f16 + (static_cast<size_t>(oc) * c_in + ic) * 9u;
+            float g[9];
+            for (int k = 0; k < 9; ++k) g[k] = f16_to_f32(gw[k]);
+
+            float tmp[4][3];
+            for (int col = 0; col < 3; ++col) {
+                const float g0 = g[0 * 3 + col];
+                const float g1 = g[1 * 3 + col];
+                const float g2 = g[2 * 3 + col];
+                tmp[0][col] = g0;
+                tmp[1][col] = 0.5f * (g0 + g1 + g2);
+                tmp[2][col] = 0.5f * (g0 - g1 + g2);
+                tmp[3][col] = g2;
+            }
+            const size_t dst_off = static_cast<size_t>(oc) * c_in + ic;
+            for (int row = 0; row < 4; ++row) {
+                const float t0 = tmp[row][0];
+                const float t1 = tmp[row][1];
+                const float t2 = tmp[row][2];
+                U[(row * 4 + 0) * u_stride + dst_off] = t0;
+                U[(row * 4 + 1) * u_stride + dst_off] = 0.5f * (t0 + t1 + t2);
+                U[(row * 4 + 2) * u_stride + dst_off] = 0.5f * (t0 - t1 + t2);
+                U[(row * 4 + 3) * u_stride + dst_off] = t2;
+            }
+        }
+    }
+
+    // 2. Spatial tile batches
+    for (size_t t0 = 0; t0 < total_tiles; t0 += batch_cap) {
+        const size_t cur_tiles = std::min(batch_cap, total_tiles - t0);
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(cur_tiles * static_cast<size_t>(c_in) >= 1024)
+#endif
+        for (int64_t ti = 0; ti < static_cast<int64_t>(cur_tiles); ++ti) {
+            const size_t global_t = t0 + static_cast<size_t>(ti);
+            const int th = static_cast<int>(global_t / static_cast<size_t>(tiles_w));
+            const int tw = static_cast<int>(global_t % static_cast<size_t>(tiles_w));
+            const int base_y = th * 2 - 1;
+            const int base_x = tw * 2 - 1;
+
+            for (int ic = 0; ic < c_in; ++ic) {
+                const float* plane = input + static_cast<size_t>(ic) * hw;
+                float d[4][4];
+                for (int r = 0; r < 4; ++r) {
+                    const int iy = base_y + r;
+                    if (iy < 0 || iy >= h_in) {
+                        d[r][0] = d[r][1] = d[r][2] = d[r][3] = 0.0f;
+                    } else {
+                        const float* row = plane + static_cast<size_t>(iy) * w_in;
+                        for (int c = 0; c < 4; ++c) {
+                            const int ix = base_x + c;
+                            d[r][c] = (ix >= 0 && ix < w_in) ? row[ix] : 0.0f;
+                        }
+                    }
+                }
+                float tmp[4][4];
+                for (int c = 0; c < 4; ++c) {
+                    tmp[0][c] = d[0][c] - d[2][c];
+                    tmp[1][c] = d[1][c] + d[2][c];
+                    tmp[2][c] = d[2][c] - d[1][c];
+                    tmp[3][c] = d[1][c] - d[3][c];
+                }
+                const size_t dst_off = static_cast<size_t>(ti) * c_in + ic;
+                for (int r = 0; r < 4; ++r) {
+                    V[(r * 4 + 0) * v_stride + dst_off] = tmp[r][0] - tmp[r][2];
+                    V[(r * 4 + 1) * v_stride + dst_off] = tmp[r][1] + tmp[r][2];
+                    V[(r * 4 + 2) * v_stride + dst_off] = tmp[r][2] - tmp[r][1];
+                    V[(r * 4 + 3) * v_stride + dst_off] = tmp[r][1] - tmp[r][3];
+                }
+            }
+        }
+
+        for (int p = 0; p < 16; ++p) {
+            matmul_f32(U + static_cast<size_t>(p) * u_stride,
+                       V + static_cast<size_t>(p) * v_stride,
+                       M_buf + static_cast<size_t>(p) * m_stride,
+                       static_cast<size_t>(c_out),
+                       cur_tiles,
+                       static_cast<size_t>(c_in),
+                       true);
+        }
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(static_cast<size_t>(c_out) * cur_tiles >= 1024)
+#endif
+        for (int oc = 0; oc < c_out; ++oc) {
+            const float b = bias ? bias[oc] : 0.0f;
+            float* out_plane = output + static_cast<size_t>(oc) * hw;
+            for (size_t ti = 0; ti < cur_tiles; ++ti) {
+                const size_t m_off = static_cast<size_t>(oc) * cur_tiles + ti;
+                float m[4][4];
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) m[r][c] = M_buf[(r * 4 + c) * m_stride + m_off];
+                }
+                float tmp[2][4];
+                for (int c = 0; c < 4; ++c) {
+                    tmp[0][c] = m[0][c] + m[1][c] + m[2][c];
+                    tmp[1][c] = m[1][c] - m[2][c] - m[3][c];
+                }
+                const float y00 = tmp[0][0] + tmp[0][1] + tmp[0][2] + b;
+                const float y01 = tmp[0][1] - tmp[0][2] - tmp[0][3] + b;
+                const float y10 = tmp[1][0] + tmp[1][1] + tmp[1][2] + b;
+                const float y11 = tmp[1][1] - tmp[1][2] - tmp[1][3] + b;
+
+                const size_t global_t = t0 + ti;
+                const int oy = static_cast<int>(global_t / static_cast<size_t>(tiles_w)) * 2;
+                const int ox = static_cast<int>(global_t % static_cast<size_t>(tiles_w)) * 2;
                 if (oy < h_in) {
                     if (ox < w_in) out_plane[static_cast<size_t>(oy) * w_in + ox] = y00;
                     if (ox + 1 < w_in) out_plane[static_cast<size_t>(oy) * w_in + (ox + 1)] = y01;

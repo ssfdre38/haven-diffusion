@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(haven_diffusion VERSION 0.4.0 LANGUAGES CXX)
+project(haven_diffusion VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,12 +36,15 @@ add_library(haven_diff_core STATIC
     src/compute.cpp
     src/quant.cpp
     src/backend.cpp
+    src/haven_memory.cpp
+    src/lora.cpp
     src/tokenizer.cpp
     src/clip.cpp
     src/vae.cpp
     src/unet.cpp
     src/scheduler.cpp
     src/pipeline.cpp
+    src/haven_features.cpp
 )
 
 target_include_directories(haven_diff_core

@@ -2,6 +2,9 @@
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
+#include "haven_diff/haven_features.hpp"
+#include "haven_diff/haven_memory.hpp"
+#include "haven_diff/lora.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
@@ -1289,6 +1292,205 @@ void test_unet_and_png_pipeline() {
     std::filesystem::remove(tmp_png);
 }
 
+// ============================================================================
+// 15. Fused F16 Winograd Parity + HAVENMEM v2 Binary Round-Trip
+// ============================================================================
+void test_f16_winograd_and_hmb_v2() {
+    haven_diff::DeterministicRng rng(4242);
+    haven_diff::ScratchArena arena(4u * 1024u * 1024u);
+
+    // 15a. Fused F16 Winograd 3x3 exact parity vs F32 Winograd on dequantized weights
+    {
+        constexpr int ci = 20, co = 18, h = 9, w = 7;
+        std::vector<float> in(ci * h * w), wf32(co * ci * 9), b(co);
+        rng.fill_normal_f32(in.data(), in.size());
+        rng.fill_normal_f32(wf32.data(), wf32.size());
+        rng.fill_normal_f32(b.data(), b.size());
+        for (float& v : in) v *= 0.25f;
+        for (float& v : wf32) v *= 0.25f;
+
+        std::vector<uint16_t> wf16(wf32.size());
+        std::vector<float> wdec(wf32.size());
+        for (size_t i = 0; i < wf32.size(); ++i) {
+            wf16[i] = haven_diff::compute::f32_to_f16(wf32[i]);
+            wdec[i] = haven_diff::compute::f16_to_f32(wf16[i]);
+        }
+
+        std::vector<float> out_fused(co * h * w), out_ref(co * h * w);
+        haven_diff::compute::conv2d_3x3_winograd_f16w_f32(in.data(), wf16.data(), b.data(), out_fused.data(), ci, h, w, co, &arena);
+        haven_diff::compute::conv2d_3x3_winograd_f32(in.data(), wdec.data(), b.data(), out_ref.data(), ci, h, w, co, &arena);
+        for (size_t i = 0; i < out_fused.size(); ++i) {
+            check(near(out_fused[i], out_ref[i], 1e-4f), "Fused F16 Winograd diverged from F32 Winograd");
+        }
+    }
+
+    // 15b. HAVENMEM v2 binary vault round-trip & semantic cosine retrieval
+    {
+        haven_diff::HavenMemoryVault vault;
+        vault.add_memory(haven_diff::HmbAnchor{
+            0, "SDXL Lightning Recipe", "4 steps EulerTrailing cfg 1.5 portrait lighting", "SEMANTIC", 0.95f, 0.90f, 0, 0, {}
+        });
+        vault.add_memory(haven_diff::HmbAnchor{
+            0, "Duo Portrait Layout", "disjoint sub-tile isolation prevents subject cloning", "CORE_IDENTITY", 1.0f, 1.0f, 0, 0, {}
+        });
+
+        const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_vault.hmb";
+        std::string err;
+        check(vault.save_to_file(tmp.string(), err), err.c_str());
+
+        haven_diff::HavenMemoryVault loaded;
+        check(loaded.load_from_file(tmp.string(), err), err.c_str());
+        check(loaded.count() == 2 && loaded.embedding_dim() == 128, "HMB v2 reload count/dim mismatch");
+
+        const auto hits = loaded.search_top_k("portrait sub-tile cloning", 2, 0.1f);
+        check(!hits.empty() && hits[0].anchor->concept_name == "Duo Portrait Layout",
+              "HMB v2 top-1 semantic retrieval mismatch");
+        std::filesystem::remove(tmp);
+    }
+}
+
+// ============================================================================
+// 16. Live Non-Destructive LoRA Overlay Numerical Parity
+// ============================================================================
+void test_lora_overlay_parity() {
+    haven_diff::DeterministicRng rng(6060);
+    constexpr int M = 5, N = 16, K = 12, R = 4;
+
+    MiniSafetensorsBuilder base_sb;
+    base_sb.add_normal("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn1.to_q.weight", {N, K}, rng, 0.3f);
+
+    MiniSafetensorsBuilder lora_sb;
+    lora_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_down.weight", {R, K}, rng, 0.3f);
+    lora_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_up.weight", {N, R}, rng, 0.3f);
+    lora_sb.add_f32("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.alpha", {}, {8.0f}); // alpha/rank = 2.0
+
+    const auto tmp_base = std::filesystem::temp_directory_path() / "haven_diff_test_lora_base.safetensors";
+    const auto tmp_lora = std::filesystem::temp_directory_path() / "haven_diff_test_lora_delta.safetensors";
+    base_sb.write_to(tmp_base);
+    lora_sb.write_to(tmp_lora);
+
+    std::string err;
+    {
+        auto base_ar = haven_diff::WeightArchive::open(tmp_base.string(), err);
+        check(base_ar != nullptr, err.c_str());
+
+        haven_diff::LoraStack stack;
+        constexpr float strength = 0.75f;
+        check(stack.add_lora(tmp_lora.string(), strength, *base_ar, err), err.c_str());
+        check(stack.total_delta_count() == 1, "Expected 1 matched LoRA delta");
+
+        auto cpu = haven_diff::create_cpu_backend();
+        haven_diff::LoraOverlayBackend overlay(*cpu, stack);
+
+        auto w_tv = base_ar->find_tensor("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn1.to_q.weight");
+        check(w_tv.has_value(), "Missing base tensor");
+
+        std::vector<float> X(M * K), Y_overlay(M * N);
+        rng.fill_normal_f32(X.data(), X.size());
+        check(overlay.linear(X.data(), *w_tv, nullptr, Y_overlay.data(), M), "LoraOverlayBackend::linear failed");
+
+        // Analytical reference: W_merged = W + (strength * alpha / rank) * (Up @ Down)
+        const auto& W = base_sb.recs[0].data;
+        const auto& Down = lora_sb.recs[0].data;
+        const auto& Up = lora_sb.recs[1].data;
+        const float sc = strength * (8.0f / static_cast<float>(R));
+        std::vector<float> W_merged = W;
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) {
+                float delta = 0.0f;
+                for (int r = 0; r < R; ++r) delta += Up[n * R + r] * Down[r * K + k];
+                W_merged[n * K + k] += sc * delta;
+            }
+        }
+        std::vector<float> Y_ref(M * N);
+        haven_diff::compute::matmul_f32(X.data(), W_merged.data(), Y_ref.data(), M, N, K, true);
+        for (size_t i = 0; i < Y_ref.size(); ++i) {
+            check(near(Y_overlay[i], Y_ref[i], 1e-4f), "LoraOverlayBackend output diverged from analytical merged matmul");
+        }
+    }
+
+    std::filesystem::remove(tmp_base);
+    std::filesystem::remove(tmp_lora);
+}
+
+// ============================================================================
+// 17. AutoCap Resolution Planner, EulerTrailing & RegionalPredictor Isolation
+// ============================================================================
+void test_autocap_and_regional_predictor() {
+    // AutoCap: 1408x2432 SD1.5 must cap down into SD1.5 native budget (~512x768) preserving portrait ratio
+    const auto plan_sd15 = haven_diff::plan_native_resolution(haven_diff::ModelFamily::Sd15, 1408, 2432);
+    check(plan_sd15.was_capped && plan_sd15.height <= 768 && plan_sd15.width < plan_sd15.height,
+          "SD1.5 AutoCap portrait bounds failed");
+    const auto plan_sdxl = haven_diff::plan_native_resolution(haven_diff::ModelFamily::Sdxl, 1024, 1024);
+    check(!plan_sdxl.was_capped && plan_sdxl.width == 1024 && plan_sdxl.height == 1024,
+          "SDXL 1024x1024 should pass uncapped");
+
+    // EulerTrailing 4-step schedule check: [999, 749, 499, 249] -> 0
+    haven_diff::NoiseScheduler trailing(haven_diff::SamplerKind::EulerTrailing, 4);
+    check(near(static_cast<float>(trailing.schedule()[0].timestep), 999.0f, 1.0f) &&
+          near(static_cast<float>(trailing.schedule()[3].timestep), 249.0f, 1.0f) &&
+          near(static_cast<float>(trailing.schedule()[3].sigma_next), 0.0f, 1e-6f),
+          "EulerTrailing 4-step schedule mismatch");
+
+    // RegionalPredictor disjoint left/right isolation check:
+    // Left region predicts target x0=0.2, right region predicts target x0=0.8, 0 polish steps ->
+    // left pixel MUST converge to ~0.2 and right pixel MUST converge to ~0.8 with zero bleed!
+    struct RegionAwareEncoder final : public haven_diff::ITextEncoder {
+        bool encode(const std::string& p, haven_diff::Conditioning& out, std::string&) override {
+            out.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 1});
+            out.context.f32_data()[0] = (p == "left") ? 0.2f : ((p == "right") ? 0.8f : 0.5f);
+            return true;
+        }
+    };
+    struct RegionTargetDenoiser final : public haven_diff::IDenoiser {
+        haven_diff::ModelFamily family() const noexcept override { return haven_diff::ModelFamily::Sd15; }
+        int latent_channels() const noexcept override { return 4; }
+        int spatial_compression() const noexcept override { return 8; }
+        bool predict(const haven_diff::TensorBuffer& lat, double ts, const haven_diff::Conditioning& cond,
+                     haven_diff::TensorBuffer& out, std::string&) override {
+            // Reconstruct sigma from timestep via NoiseScheduler helper: for LCM/Euler, exact eps = (x_in/c_in - target)/sigma
+            // Simpler: use FlowVelocity where x_in = x_t and v = (x_t - target) / t!
+            const float t = std::max(static_cast<float>(ts / 1000.0), 1e-4f);
+            const float target = cond.context.f32_data()[0];
+            out = haven_diff::TensorBuffer(haven_diff::DType::F32, lat.shape().dims);
+            const float* in = lat.f32_data();
+            float* dst = out.f32_data();
+            for (int64_t i = 0; i < lat.shape().numel(); ++i) dst[i] = (in[i] - target) / t;
+            return true;
+        }
+        haven_diff::PredictionType prediction_type() const noexcept override { return haven_diff::PredictionType::FlowVelocity; }
+    };
+
+    RegionAwareEncoder enc;
+    RegionTargetDenoiser den;
+    IdentityVae vae;
+    haven_diff::RegionalPredictor rp(enc, den, vae);
+
+    haven_diff::RegionalGenerationRequest rreq;
+    rreq.base.prompt = "global";
+    rreq.base.width = 128;  // 16x16 latent
+    rreq.base.height = 64;  // 8x16 latent
+    rreq.base.steps = 4;
+    rreq.base.cfg_scale = 1.0f;
+    rreq.base.sampler = haven_diff::SamplerKind::RectifiedFlow;
+    rreq.polish_steps = 0;
+    rreq.feather_latent = 0;
+    rreq.regions = {
+        haven_diff::RegionSpec{"left",  0.0f, 0.0f, 0.5f, 1.0f, 1.0f},
+        haven_diff::RegionSpec{"right", 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+
+    haven_diff::ImageRgb8 img;
+    std::string err;
+    check(rp.generate(rreq, img, err), err.c_str());
+    check(img.valid() && img.width == 16 && img.height == 8, "RegionalPredictor dimensions wrong");
+    // Left half pixel (0,0): ~0.2*255=51; right half pixel (15,0): ~0.8*255=204
+    const uint8_t px_left = img.pixels[0];
+    const uint8_t px_right = img.pixels[15 * 3];
+    check(px_left >= 48 && px_left <= 54, "RegionalPredictor left sub-tile bleed detected");
+    check(px_right >= 200 && px_right <= 208, "RegionalPredictor right sub-tile bleed detected");
+}
+
 } // namespace
 
 int main() {
@@ -1307,7 +1509,10 @@ int main() {
         test_clip_l_and_openclip_dual();
         test_taesd_and_tiled_vae();
         test_unet_and_png_pipeline();
-        std::cout << "ALL 14 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3B TESTS PASSED (AVX2="
+        test_f16_winograd_and_hmb_v2();
+        test_lora_overlay_parity();
+        test_autocap_and_regional_predictor();
+        std::cout << "ALL 17 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3C TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

@@ -54,18 +54,6 @@ public:
         ScratchArena& ws = arena ? *arena : local_arena;
         ScopedScratch scope(ws);
 
-        const float* w_ptr = nullptr;
-        if (weight.dtype == DType::F32) {
-            w_ptr = weight.as<float>();
-        } else {
-            float* w_tmp = ws.allocate<float>(expected_elems);
-            if (!w_tmp) return false;
-            if (!quant::dequantize_row(weight.dtype, weight.data, w_tmp, expected_elems)) {
-                return false;
-            }
-            w_ptr = w_tmp;
-        }
-
         const float* b_ptr = nullptr;
         if (bias && bias->valid()) {
             if (static_cast<size_t>(bias->numel()) < static_cast<size_t>(c_out)) return false;
@@ -79,6 +67,26 @@ public:
                 }
                 b_ptr = b_tmp;
             }
+        }
+
+        // Fused F16-weight Winograd fast path: avoids allocating & dequantizing full F32 conv weights!
+        if (weight.dtype == DType::F16 && k_h == 3 && k_w == 3 && stride == 1 && padding == 1 &&
+            c_in >= 16 && c_out >= 16 && h_in >= 4 && w_in >= 4) {
+            compute::conv2d_3x3_winograd_f16w_f32(input, weight.as<uint16_t>(), b_ptr, output,
+                                                  c_in, h_in, w_in, c_out, &ws);
+            return true;
+        }
+
+        const float* w_ptr = nullptr;
+        if (weight.dtype == DType::F32) {
+            w_ptr = weight.as<float>();
+        } else {
+            float* w_tmp = ws.allocate<float>(expected_elems);
+            if (!w_tmp) return false;
+            if (!quant::dequantize_tensor(weight, w_tmp, expected_elems)) {
+                return false;
+            }
+            w_ptr = w_tmp;
         }
 
         compute::conv2d_nchw_f32(input, w_ptr, b_ptr, output,

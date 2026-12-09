@@ -157,6 +157,24 @@ NoiseScheduler::NoiseScheduler(SamplerKind kind, int steps, float flow_shift) : 
         return;
     }
 
+    if (kind == SamplerKind::EulerTrailing) {
+        // SGM Uniform / Trailing spacing (e.g., 4 steps -> [999, 749, 499, 249] -> 0) for SDXL Lightning/Turbo
+        for (int i = 0; i < n_steps; ++i) {
+            const double ts = std::clamp(999.0 - (1000.0 * static_cast<double>(i)) / static_cast<double>(n_steps), 0.0, 999.0);
+            const double sigma = interp_sigma(table_sigmas, ts);
+            const int idx = std::clamp(static_cast<int>(std::llround(ts)), 0, 999);
+            schedule_[static_cast<size_t>(i)].timestep = ts;
+            schedule_[static_cast<size_t>(i)].sigma = sigma;
+            schedule_[static_cast<size_t>(i)].alpha_bar = alpha_bars[static_cast<size_t>(idx)];
+            schedule_[static_cast<size_t>(i)].c_in = compute_c_in(sigma);
+        }
+        for (int i = 0; i < n_steps; ++i) {
+            schedule_[static_cast<size_t>(i)].sigma_next =
+                (i + 1 < n_steps) ? schedule_[static_cast<size_t>(i + 1)].sigma : 0.0;
+        }
+        return;
+    }
+
     if (kind == SamplerKind::Euler || kind == SamplerKind::EulerAncestral) {
         for (int i = 0; i < n_steps; ++i) {
             const double ts = n_steps > 1
@@ -227,7 +245,7 @@ void NoiseScheduler::step(int step_index,
         return;
     }
 
-    if (kind_ == SamplerKind::Euler) {
+    if (kind_ == SamplerKind::Euler || kind_ == SamplerKind::EulerTrailing) {
         const float dt = sigma_next - sigma;
         if (pred_type == PredictionType::Epsilon) {
             for (size_t i = 0; i < count; ++i) {

@@ -24,13 +24,13 @@ Sovereign, zero-dependency ISO C++20 diffusion engine by **Barrer Software (`ssf
 - **T5-XXL SentencePiece + Embedder**: Clean SentencePiece encoder for Flux/SD3 flow models with optional quantized/mmap storage so embeddings stay fast on 6-core workstation CPUs *(Next)*.
 - **Clean CFG + Aspect Discipline**: Proper guidance scaling (`cfg`, negative embedding normalization, and native-bucket AutoCap constraints so SDXL/Flux never stretch into multi-limb artifacts).
 
-## Phase 3 — First-Class Diffusion Architectures & Samplers *(SD1.5/SDXL UNet + VAE + End-to-End txt2img Implemented)*
-- **VAE Decoders *(Implemented)***: `TaesdDecoder` (fast 8x preview) and `AutoencoderKlDecoder` (SDXL / SD1.5 standalone or `first_stage_model.*` with feathered spatial tiling for low-RAM `1024x1024` CPU decoding).
-- **SD1.5 & SDXL UNet Engine *(Implemented)***: Unified dynamic `UnetDenoiser` (`input_blocks`, `middle_block`, `output_blocks`, `time_embed`, SDXL `label_emb` micro-conditioning, `SpatialTransformer` self/cross FlashAttention + GEGLU, Winograd 3x3 ResBlocks) + zero-dep clean-room PNG writer + `haven-diff-cli --txt2img`.
+## Phase 3 — First-Class Diffusion Architectures & Samplers *(SD1.5/SDXL Verified Live + LoRA + HAVENMEM v2 + RegionalPredictor)*
+- **VAE Decoders *(Verified Live)***: `TaesdDecoder` (fast 8x preview) and `AutoencoderKlDecoder` (SDXL / SD1.5 standalone or `first_stage_model.*` with feathered spatial tiling verified seam-free at `768x768`).
+- **SD1.5 & SDXL UNet Engine *(Verified Live)***: Unified dynamic `UnetDenoiser` (`input_blocks`, `middle_block`, `output_blocks`, `time_embed`, SDXL `label_emb` micro-conditioning, `SpatialTransformer` self/cross FlashAttention + GEGLU, fused F16 Winograd 3x3 ResBlocks) + zero-dep clean-room PNG writer + `EulerTrailing` (SGM Uniform) + `haven-diff-cli --txt2img` verified on both `DreamShaper8_LCM` (`512x512`) and `realvisxl-v5.0-lightning-Q4_K_S.gguf` (`768x768`).
+- **Live Non-Destructive LoRA Merging *(Implemented)***: `LoraStack` + `LoraOverlayBackend` supporting Kohya SD1.5/SDXL UNet & TE1/TE2 (including fused OpenCLIP QKV slices) directly over mmap'd F16/Q4_K/Q8_0 base weights with zero base weight mutation.
+- **Native Haven Capabilities *(Implemented)***: Native `HAVENMEM v2` binary vault (`HavenMemoryVault`, 136B header / 84B record / 128-dim vector compatible with `haven-cpp` & Ash), `plan_native_resolution` AutoCap, and `RegionalPredictor` (disjoint spatial sub-tile isolation + proportional global polish). C++ tiled ESRGAN (`x2`/`x4`) upscaler + de-halo post-filter & `img2img` next.
 - **DiffusionForge Native DiT + VAE (Target 0 — Sovereign Loop)**: Native loader and inference runner for `DiffusionForge`'s from-scratch `VAE -> DiT` GGUF models, proving full end-to-end Barrer Software train-to-infer parity.
 - **Flux / Rectified Flow DiT (Primary Target 2)**: Dual-stream & single-stream MMDiT blocks with 2D axial RoPE and flow-matching ODE solver (`Euler`, `Heun`).
-- **Pipelines & LoRA**: `txt2img`, `img2img`, inpainting mask blend, and live non-destructive **LoRA delta merging**.
-- **Native Haven Capabilities**: Built-in `RegionalPredictor` (disjoint spatial sub-tile isolation + proportional global polish), native **HAVENMEM v2 / Visual HMB** (136B header / 84B record / 128-dim vector compatible with `haven-cpp` & Ash), and C++ tiled ESRGAN (`x2`/`x4`) upscaler + de-halo post-filter.
 - **Golden Parity Harness**: Automated PSNR/SSIM & per-layer cosine checks (`>= 0.995`) against reference Python/Diffusers & DiffusionForge outputs before promoting models.
 
 ## Phase 4 — Sovereign Server, Haven NB API & Native WebUI

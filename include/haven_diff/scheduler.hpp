@@ -12,6 +12,7 @@ enum class SamplerKind : uint8_t {
     RectifiedFlow = 2,
     EulerAncestral = 3,
     Dpmpp2mKarras = 4,
+    EulerTrailing = 5, // SGM Uniform / Trailing timesteps (ideal for 4-8 step SDXL Lightning & Turbo)
 };
 
 enum class PredictionType : uint8_t {

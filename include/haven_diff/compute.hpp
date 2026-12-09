@@ -80,6 +80,17 @@ void conv2d_3x3_winograd_f32(const float* input,
                              int c_out,
                              ScratchArena* arena = nullptr) noexcept;
 
+/// Fused F16-weight Winograd F(2x2, 3x3) NCHW Conv2D (eliminates F16->F32 weight materialization).
+void conv2d_3x3_winograd_f16w_f32(const float* input,
+                                  const uint16_t* weight_f16,
+                                  const float* bias,
+                                  float* output,
+                                  int c_in,
+                                  int h_in,
+                                  int w_in,
+                                  int c_out,
+                                  ScratchArena* arena = nullptr) noexcept;
+
 /// Auto-dispatching NCHW Conv2D (selects 1x1 direct GEMM, Winograd 3x3, or tiled im2col).
 void conv2d_nchw_f32(const float* input,
                      const float* weight,
