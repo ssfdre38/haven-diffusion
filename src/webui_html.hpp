@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #pragma once
 
 #include <string>
@@ -228,8 +231,8 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
           <input id="cfgIn" type="number" min="1" max="20" step="0.1" value="1.5">
         </div>
         <div>
-          <label for="seedIn">Seed</label>
-          <input id="seedIn" type="number" min="0" value="42">
+          <label for="seedIn" title="-1 generates a fresh random seed every run">Seed (-1=Rnd)</label>
+          <input id="seedIn" type="number" min="-1" value="-1" title="-1 = random seed each generation">
         </div>
       </div>
 
@@ -269,7 +272,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
     </div>
 
     <div class="controls-footer">
-      <button class="btn" id="randSeedBtn" type="button" title="Randomize Seed">Dice</button>
+      <button class="btn" id="randSeedBtn" type="button" title="Reset Seed to -1 (Random every run)">Rnd (-1)</button>
       <button class="btn btn-ember" id="genBtn" type="button" title="Ctrl+Enter">Generate Image</button>
     </div>
   </section>
@@ -395,7 +398,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
   };
   $("loraStr").oninput = e => $("loraStrVal").textContent = Number(e.target.value).toFixed(2);
   $("strIn").oninput = e => $("strVal").textContent = Number(e.target.value).toFixed(2);
-  $("randSeedBtn").onclick = () => $("seedIn").value = Math.floor(Math.random() * 2147483647);
+  $("randSeedBtn").onclick = () => $("seedIn").value = -1;
 
   document.querySelectorAll(".chip[data-sz]").forEach(btn => {
     btn.onclick = () => {
@@ -533,7 +536,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
       sampler: $("samplerSel").value,
       steps: Number($("stepsIn").value),
       cfg_scale: Number($("cfgIn").value),
-      seed: Number($("seedIn").value),
+      seed: $("seedIn").value === "" ? -1 : Number($("seedIn").value),
     };
     if (initB64) {
       body.init_image_b64 = initB64;

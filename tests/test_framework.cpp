@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #include "haven_diff/arena.hpp"
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
@@ -2317,6 +2320,12 @@ void test_golden_parity_and_multi_lora() {
         }
     }
     std::filesystem::remove(p_base); std::filesystem::remove(p_l1); std::filesystem::remove(p_l2);
+
+    // Random seed helper bounds & non-degeneracy check
+    const uint64_t rs1 = haven_diff::generate_random_seed();
+    const uint64_t rs2 = haven_diff::generate_random_seed();
+    check(rs1 >= 1 && rs1 <= 2147483647ULL && rs2 >= 1 && rs2 <= 2147483647ULL && rs1 != rs2,
+          "generate_random_seed out of bounds or constant");
 }
 
 } // namespace

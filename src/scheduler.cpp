@@ -1,7 +1,13 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #include "haven_diff/scheduler.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <random>
 
 namespace haven_diff {
 
@@ -34,6 +40,23 @@ void DeterministicRng::fill_normal_f32(float* dst, size_t count) noexcept {
             dst[i++] = static_cast<float>(z1);
         }
     }
+}
+
+uint64_t generate_random_seed() noexcept {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t ent = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    try {
+        std::random_device rd;
+        ent ^= (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+    }
+    ent ^= (++counter) * 0x9E3779B97F4A7C15ULL;
+    // SplitMix64 avalanche into clean positive 31-bit seed [1, 2147483647]
+    ent = (ent ^ (ent >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    ent = (ent ^ (ent >> 27)) * 0x94D049BB133111EBULL;
+    ent ^= (ent >> 31);
+    return (ent % 2147483647ULL) + 1ULL;
 }
 
 namespace {

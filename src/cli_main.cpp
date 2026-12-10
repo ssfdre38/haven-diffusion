@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #include "haven_diff/arena.hpp"
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
@@ -424,7 +427,7 @@ int run_txt2img(int argc, char** argv) {
     float guidance = 3.5f;
     float flow_shift = 3.0f;
     bool flow_shift_set = false;
-    uint64_t seed = 42;
+    int64_t seed_arg = -1;
     int tile_sz = 64;
     bool sampler_set = false;
     haven_diff::SamplerKind sampler = haven_diff::SamplerKind::Euler;
@@ -463,7 +466,7 @@ int run_txt2img(int argc, char** argv) {
         else if (opt == "--height") height = std::atoi(argv[++i]);
         else if (opt == "--steps") steps = std::atoi(argv[++i]);
         else if (opt == "--cfg") cfg = std::strtof(argv[++i], nullptr);
-        else if (opt == "--seed") seed = std::strtoull(argv[++i], nullptr, 10);
+        else if (opt == "--seed") seed_arg = std::strtoll(argv[++i], nullptr, 10);
         else if (opt == "--tile") tile_sz = std::atoi(argv[++i]);
         else if (opt == "--sampler") {
             sampler = parse_sampler(argv[++i]);
@@ -685,6 +688,11 @@ int run_txt2img(int argc, char** argv) {
         }
     }
 
+    const bool seed_was_random = (seed_arg < 0);
+    const uint64_t seed = seed_was_random
+        ? haven_diff::generate_random_seed()
+        : static_cast<uint64_t>(seed_arg);
+
     const char* mode_label = init_image_path.empty()
         ? "txt2img"
         : (mask_image_path.empty() ? "img2img" : "inpaint");
@@ -697,7 +705,8 @@ int run_txt2img(int argc, char** argv) {
     }
     std::cout << "  VAE        : " << vae_kind << (vae_enc ? " + Encoder" : "") << " (tile=" << tile_sz << ")\n"
               << "  Params     : " << width << "x" << height << ", steps=" << steps
-              << ", cfg=" << cfg << ", sampler=" << sampler_label(sampler) << ", seed=" << seed;
+              << ", cfg=" << cfg << ", sampler=" << sampler_label(sampler)
+              << ", seed=" << seed << (seed_was_random ? " (random)" : "");
     if (!init_image_path.empty()) {
         std::cout << ", strength=" << strength;
     }
@@ -901,7 +910,7 @@ int main(int argc, char** argv) {
                   << "    options: --neg \"...\" --bpe <merges.txt> --vae <vae> --taesd <taesd> --t5 <t5> --clip <clip_l> --spiece <spiece.model> --tokenizer <tok.json>\n"
                   << "             --lora <path>:<strength> (repeatable) --init-image <in.png|ppm> --mask <mask.png|ppm> --strength 0.75\n"
                   << "             --width 512 --height 512 --autocap --steps 6 --cfg 1.5 --guidance 3.5 --flow-shift 3.0\n"
-                  << "             --sampler lcm|euler|euler_trailing|euler_a|dpmpp2m|flow|flow_heun --seed 42 --tile 64\n";
+                  << "             --sampler lcm|euler|euler_trailing|euler_a|dpmpp2m|flow|flow_heun --seed -1 --tile 64\n";
         return 0;
     }
 

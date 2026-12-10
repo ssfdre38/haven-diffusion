@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #pragma once
 
 #include <cstddef>
@@ -40,6 +43,9 @@ public:
 private:
     uint64_t state_;
 };
+
+/// Generates a fresh positive random seed in [1, 2147483647] (used when seed < 0 / -1).
+uint64_t generate_random_seed() noexcept;
 
 class NoiseScheduler {
 public:

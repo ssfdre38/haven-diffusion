@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
@@ -807,7 +810,10 @@ public:
         const float cfg = std::clamp(static_cast<float>(body.num("cfg_scale", default_cfg)), 1.0f, 20.0f);
         const float guidance = std::clamp(static_cast<float>(body.num("guidance", 3.5)), 1.0f, 15.0f);
         const float flow_shift = std::clamp(static_cast<float>(body.num("flow_shift", 3.0)), 1.0f, 6.0f);
-        const uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(body.num("seed", 42.0))));
+        const int64_t raw_seed = static_cast<int64_t>(std::llround(body.num("seed", -1.0)));
+        const uint64_t seed = (raw_seed < 0)
+            ? haven_diff::generate_random_seed()
+            : static_cast<uint64_t>(raw_seed);
         const std::string neg = body.str("negative_prompt");
         const float strength = std::clamp(static_cast<float>(body.num("strength", 0.75)), 0.05f, 1.0f);
 

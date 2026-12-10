@@ -91,3 +91,18 @@ Open `http://127.0.0.1:1234/` in your browser.
 ```
 
 See [ROADMAP.md](ROADMAP.md) for the complete architecture roadmap and verified milestones.
+
+---
+
+## License
+
+**Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.**
+
+`haven-diffusion` is **multi-licensed** under:
+
+1. **GNU Affero General Public License v3.0 (AGPLv3)** — see [LICENSE](LICENSE) (free for personal use, research, and AGPLv3-compliant open-source projects, including network-service disclosure under AGPLv3 Section 13).
+2. **Haven Diffusion Commercial License** — see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) (required for closed-source embedding, internal enterprise proprietary products, or proprietary hosted SaaS/APIs).
+3. **Haven Diffusion Resell, Marketplace & OEM Commercial License** — see [RESELL_COMMERCIAL_LICENSE.md](RESELL_COMMERCIAL_LICENSE.md) (required for paid AI agent skill marketplaces, white-label platforms, or OEM redistribution).
+
+See [NOTICE](NOTICE) for clean-room provenance and runtime weight separation. Images you generate and weights you supply remain **100% yours**.
+

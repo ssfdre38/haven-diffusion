@@ -1,0 +1,26 @@
+Haven Diffusion (haven-diffusion)
+Copyright (C) 2026 Daniel Elliott / Barrer Software
+
+This software is multi-licensed under:
+- GNU Affero General Public License v3.0 (AGPLv3, see LICENSE)
+- Haven Diffusion Commercial License (see COMMERCIAL_LICENSE.md)
+- Haven Diffusion Resell, Marketplace & OEM Commercial License (see RESELL_COMMERCIAL_LICENSE.md)
+
+===============================================================================
+Clean-Room Provenance & Runtime Weight Separation
+===============================================================================
+
+1. Zero-Dependency ISO C++20 Core
+   haven_diff_core, haven-diff-cli, haven-diff-server, haven_diff_tests, and
+   the embedded Haven Diffusion Studio WebUI are authored clean-room in ISO
+   C++20 using only the C++ standard library, OpenMP (optional), and OS system
+   APIs (Win32 CreateFileMappingW / Winsock2 on Windows; POSIX mmap / BSD
+   sockets on Unix/Linux). Zero third-party ML, tensor, HTTP, JSON, PNG/zlib,
+   or tokenizer libraries are bundled in the source tree.
+
+2. User-Supplied Model Weights & External Assets (not redistributed)
+   Users may load their own trained checkpoints (e.g., Barrer Software
+   Diffusion Forge HavenBundle models) or third-party Safetensors / GGUF
+   weights, VAEs, LoRAs, ESRGAN upscalers, CLIP BPE merges, or SentencePiece
+   vocabularies at runtime. Each external model weight file remains governed
+   solely by its own upstream license.
