@@ -1,0 +1,24 @@
+# Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+#
+# Haven Diffusion Studio & OpenAI HTTP/SSE Daemon (systemd user unit)
+# Install to ~/.config/systemd/user/haven-diffusion.service and run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now haven-diffusion.service
+
+[Unit]
+Description=Haven Diffusion Clean-Room ISO C++20 Studio & OpenAI HTTP/SSE Server
+Documentation=https://github.com/ssfdre38/haven-diffusion
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/haven-diffusion/env
+ExecStart=/usr/bin/env haven-diff-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

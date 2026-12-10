@@ -1,0 +1,77 @@
+<!-- Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved. -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="hdBg" x1="80" y1="40" x2="432" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E182A"/>
+      <stop offset="52%" stop-color="#11101C"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+    <linearGradient id="hdRim" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F43"/>
+      <stop offset="48%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <radialGradient id="hdGlow" cx="256" cy="236" r="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6A2B" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#FF9F43" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#11101C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hdRing" x1="132" y1="132" x2="380" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F43"/>
+      <stop offset="50%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="hdSparkL" x1="256" y1="104" x2="176" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7ED"/>
+      <stop offset="42%" stop-color="#FDBA74"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="hdSparkR" x1="256" y1="104" x2="338" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFEDD5"/>
+      <stop offset="45%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="hdBase" x1="142" y1="364" x2="370" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="50%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#FF9F43"/>
+    </linearGradient>
+    <filter id="hdBlur" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <path d="M 234 31 Q 256 18 278 31 L 434 121 Q 456 134 456 160 L 456 352 Q 456 378 434 391 L 278 481 Q 256 494 234 481 L 78 391 Q 56 378 56 352 L 56 160 Q 56 134 78 121 Z"
+        fill="url(#hdBg)" stroke="url(#hdRim)" stroke-width="20" stroke-linejoin="round"/>
+  <path d="M 238 50 Q 256 40 274 50 L 418 133 Q 436 144 436 164 L 436 348 Q 436 368 418 379 L 274 462 Q 256 472 238 462 L 94 379 Q 76 368 76 348 L 76 164 Q 76 144 94 133 Z"
+        fill="url(#hdGlow)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="3"/>
+
+  <g opacity="0.28" stroke="#FF9F43" stroke-width="2.5">
+    <rect x="132" y="132" width="44" height="44" rx="9" fill="#FF6A2B" fill-opacity="0.16"/>
+    <rect x="336" y="132" width="44" height="44" rx="9" fill="#8B5CF6" fill-opacity="0.22" stroke="#A78BFA"/>
+    <rect x="132" y="294" width="44" height="44" rx="9" fill="#8B5CF6" fill-opacity="0.18" stroke="#A78BFA"/>
+    <rect x="336" y="294" width="44" height="44" rx="9" fill="#FF9F43" fill-opacity="0.18"/>
+  </g>
+
+  <circle cx="256" cy="236" r="118" stroke="url(#hdRing)" stroke-width="6" stroke-opacity="0.45" stroke-dasharray="18 12"/>
+  <circle cx="256" cy="236" r="88" stroke="#FF9F43" stroke-width="2.5" stroke-opacity="0.28"/>
+
+  <g filter="url(#hdBlur)">
+    <path d="M 256 96 C 234 176 202 208 122 236 C 202 264 234 296 256 376 Z" fill="url(#hdSparkL)"/>
+    <path d="M 256 96 C 278 176 310 208 390 236 C 310 264 278 296 256 376 Z" fill="url(#hdSparkR)"/>
+    <path d="M 256 164 L 296 236 L 256 308 L 216 236 Z" fill="#FFF7ED" fill-opacity="0.92"/>
+    <circle cx="256" cy="236" r="20" fill="#FFFFFF"/>
+  </g>
+
+  <rect x="148" y="388" width="216" height="14" rx="7" fill="url(#hdBase)" opacity="0.9"/>
+  <rect x="184" y="412" width="144" height="8" rx="4" fill="#A78BFA" opacity="0.55"/>
+
+  <circle cx="358" cy="120" r="18" fill="#FF9F43" fill-opacity="0.22"/>
+  <path d="M 358 106 L 368 120 L 358 134 L 348 120 Z" fill="#FF9F43"/>
+  <path d="M 152 106 L 160 117 L 152 128 L 144 117 Z" fill="#A78BFA"/>
+</svg>

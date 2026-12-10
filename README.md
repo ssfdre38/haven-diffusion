@@ -23,7 +23,41 @@ Zero third-party ML, tensor, HTTP, JSON, image, or tokenizer dependencies — no
 
 ---
 
-## Build
+## Install (Prebuilt Installers — Zero Compiler Needed)
+
+Download native installers from [**GitHub Releases**](https://github.com/ssfdre38/haven-diffusion/releases/latest) (all releases include `SHA256SUMS.txt` and GitHub Sigstore Build Provenance Attestations):
+
+| Platform | Installer / Package | How to Launch |
+|---|---|---|
+| **Windows x64** | `HavenDiffusion-Setup-v*-win-x64.exe` (or portable `.zip`) | Click **Haven Diffusion Studio** in Start Menu / Desktop |
+| **Ubuntu / Debian** | `haven-diffusion_*_amd64.deb` | `sudo apt install ./haven-diffusion_*_amd64.deb` → App menu or `haven-diffusion-studio` |
+| **Red Hat / Fedora / Rocky / Alma** | `haven-diffusion-*-1.x86_64.rpm` | `sudo dnf install ./haven-diffusion-*-1.x86_64.rpm` → App menu or `haven-diffusion-studio` |
+| **macOS (Apple Silicon & Intel)** | `HavenDiffusion-v*-macos-arm64.dmg` / `.pkg` (or `x64`) | Drag **Haven Diffusion Studio.app** to Applications (or run `.pkg`) |
+
+### 1-Line Installers (Auto-Verifies SHA-256)
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/ssfdre38/haven-diffusion/main/scripts/install.ps1 | iex
+```
+
+**Ubuntu, Debian, Red Hat, Fedora, Rocky, Linux & macOS:**
+```bash
+# Portable user install (~/.local/bin + desktop app launcher):
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/haven-diffusion/main/scripts/install.sh | bash
+
+# Or install via native OS package (.deb / .rpm / macOS .pkg):
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/haven-diffusion/main/scripts/install.sh | bash -s -- --package
+
+# Or headless Linux server with systemd user service:
+curl -fsSL https://raw.githubusercontent.com/ssfdre38/haven-diffusion/main/scripts/install.sh | bash -s -- --systemd
+```
+
+On first launch, **Haven Diffusion Studio** opens automatically in your browser and creates `~/HavenDiffusion/models` (auto-detecting existing checkpoints if present). Drop any SD 1.5, SDXL, Flux.1, or DiffusionForge `.safetensors`/`.gguf` model in that folder and start generating.
+
+---
+
+## Build From Source
 
 Requires CMake `>= 3.20` and a C++20 compiler (`clang++` / LLVM-MinGW, `MSVC`, or `g++`).
 

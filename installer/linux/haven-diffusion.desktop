@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Haven Diffusion Studio
+GenericName=AI Diffusion Studio
+Comment=Clean-Room ISO C++20 Diffusion Engine & Embedded Studio WebUI
+Exec=haven-diffusion-studio
+Icon=haven-diffusion
+Terminal=false
+Categories=Graphics;Art;Development;
+Keywords=AI;Diffusion;SDXL;Flux;LoRA;Image;Haven;
+StartupNotify=true

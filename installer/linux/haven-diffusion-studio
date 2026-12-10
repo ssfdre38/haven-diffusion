@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial
+#
+# One-click desktop launcher for Haven Diffusion Studio on Linux & macOS.
+# If haven-diff-server is already listening on the configured port, opens the
+# browser directly; otherwise launches haven-diff-server --open in the background.
+
+set -euo pipefail
+
+HOST="${HAVEN_DIFF_HOST:-127.0.0.1}"
+PORT="${HAVEN_DIFF_PORT:-1234}"
+
+CFG_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/haven-diffusion/server.json"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CFG_FILE="${HOME}/Library/Application Support/HavenDiffusion/server.json"
+fi
+
+if [ -f "$CFG_FILE" ]; then
+  CFG_HOST="$(sed -n 's/.*"host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_FILE" | head -n 1 || true)"
+  CFG_PORT="$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$CFG_FILE" | head -n 1 || true)"
+  [ -n "$CFG_HOST" ] && HOST="$CFG_HOST"
+  [ -n "$CFG_PORT" ] && PORT="$CFG_PORT"
+fi
+
+OPEN_HOST="$HOST"
+[ "$OPEN_HOST" = "0.0.0.0" ] && OPEN_HOST="127.0.0.1"
+URL="http://${OPEN_HOST}:${PORT}/"
+
+open_url() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    open "$1" >/dev/null 2>&1 || true
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$1" >/dev/null 2>&1 &
+  fi
+}
+
+if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 1 "http://${OPEN_HOST}:${PORT}/health" >/dev/null 2>&1; then
+  open_url "$URL"
+  exit 0
+fi
+
+SERVER_BIN="$(command -v haven-diff-server || true)"
+if [ -z "$SERVER_BIN" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+  if [ -x "${SCRIPT_DIR}/haven-diff-server" ]; then
+    SERVER_BIN="${SCRIPT_DIR}/haven-diff-server"
+  fi
+fi
+
+if [ -z "$SERVER_BIN" ]; then
+  echo "haven-diff-server not found in PATH." >&2
+  exit 1
+fi
+
+LOG_DIR="${HOME}/HavenDiffusion"
+mkdir -p "$LOG_DIR"
+nohup "$SERVER_BIN" --open "$@" >"${LOG_DIR}/studio.log" 2>&1 &

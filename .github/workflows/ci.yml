@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-and-test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify License Shield, Installer Assets & SPDX Headers
+        run: |
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md assets/haven-diffusion.svg assets/haven-diffusion.ico installer/HavenDiffusion.iss installer/INSTALLER_LICENSE.txt installer/build-installer-license.ps1 installer/wizard-banner.svg installer/wizard-banner.png installer/wizard-small.png installer/haven-diffusion.service installer/linux/haven-diffusion.desktop installer/linux/haven-diffusion-studio installer/linux/build-deb.sh installer/linux/build-rpm.sh installer/macos/build-macos-bundle.sh scripts/install.ps1 scripts/install.sh; do
+            test -f "$doc" || { echo "Missing required compliance/installer file: $doc"; exit 1; }
+          done
+          grep -q "SECTION 1 - COMMERCIAL LICENSE" installer/INSTALLER_LICENSE.txt
+          grep -q "SECTION 2 - RESELL, MARKETPLACE & OEM COMMERCIAL LICENSE" installer/INSTALLER_LICENSE.txt
+          grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" installer/INSTALLER_LICENSE.txt
+          bash -n scripts/install.sh
+          bash -n installer/linux/haven-diffusion-studio
+          bash -n installer/linux/build-deb.sh
+          bash -n installer/linux/build-rpm.sh
+          bash -n installer/macos/build-macos-bundle.sh
+          while IFS= read -r srcfile; do
+            head -n 3 "$srcfile" | grep -q "Copyright (C) 2026 Daniel Elliott / Barrer Software" || { echo "Missing Copyright header in $srcfile"; exit 1; }
+            head -n 3 "$srcfile" | grep -q "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial" || { echo "Missing SPDX header in $srcfile"; exit 1; }
+          done < <(git ls-files '*.hpp' '*.cpp')
+      - name: Configure, Build (Zero Warnings) & Run CTest
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli --version
+          ./build/haven-diff-server --version
+          ./build/haven-diff-server --license
+
+  build-and-test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-openmp
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Configure, Build & Run CTest (UCRT64 Clang)
+        shell: msys2 {0}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli.exe --version
+          ./build/haven-diff-server.exe --version
+
+  build-and-test-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenMP (libomp)
+        run: brew install libomp
+      - name: Configure, Build & Run CTest (macOS arm64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli --version
+          ./build/haven-diff-server --version

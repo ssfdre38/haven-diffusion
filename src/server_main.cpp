@@ -45,6 +45,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <shellapi.h>
 using SocketHandle = SOCKET;
 static constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 static void close_socket(SocketHandle s) noexcept { if (s != INVALID_SOCKET) closesocket(s); }
@@ -52,6 +53,7 @@ static void close_socket(SocketHandle s) noexcept { if (s != INVALID_SOCKET) clo
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 using SocketHandle = int;
 static constexpr SocketHandle kInvalidSocket = -1;
@@ -409,9 +411,189 @@ struct ServerConfig {
     std::string loras_dir;
     std::string hmb_path;
     std::string esrgan_path;
-    std::string gallery_dir = "haven_gallery";
+    std::string gallery_dir;
     int vae_tile = 64;
+    bool open_browser = false;
+    bool save_config = false;
 };
+
+std::filesystem::path get_user_home_dir() {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    if (const char* up = std::getenv("USERPROFILE"); up && *up) return fs::path(up);
+#endif
+    if (const char* home = std::getenv("HOME"); home && *home) return fs::path(home);
+    return fs::current_path();
+}
+
+std::filesystem::path default_config_path() {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    if (const char* la = std::getenv("LOCALAPPDATA"); la && *la) {
+        return fs::path(la) / "HavenDiffusion" / "server.json";
+    }
+    return get_user_home_dir() / "AppData" / "Local" / "HavenDiffusion" / "server.json";
+#elif defined(__APPLE__)
+    return get_user_home_dir() / "Library" / "Application Support" / "HavenDiffusion" / "server.json";
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return fs::path(xdg) / "haven-diffusion" / "server.json";
+    }
+    return get_user_home_dir() / ".config" / "haven-diffusion" / "server.json";
+#endif
+}
+
+bool dir_has_checkpoints(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            const std::string n = entry.path().filename().string();
+            if (ends_with_ci(n, ".safetensors") || ends_with_ci(n, ".gguf")) return true;
+        } else if (entry.is_directory(ec)) {
+            const std::string dn = to_lower(entry.path().filename().string());
+            if (dn == "checkpoints" || dn == "models" || dn == "diffusion") {
+                for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                    if (!sub.is_regular_file(ec)) continue;
+                    const std::string sn = sub.path().filename().string();
+                    if (ends_with_ci(sn, ".safetensors") || ends_with_ci(sn, ".gguf")) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void apply_default_user_dirs(ServerConfig& cfg) {
+    namespace fs = std::filesystem;
+    const fs::path home = get_user_home_dir();
+    const fs::path root = home / "HavenDiffusion";
+    std::error_code ec;
+
+    if (cfg.models_dir.empty()) {
+        const fs::path def_models = root / "models";
+        const fs::path sdcpp_models = home / "stable-diffusion-cpp" / "models";
+        if (dir_has_checkpoints(def_models)) {
+            cfg.models_dir = def_models.string();
+        } else if (dir_has_checkpoints(sdcpp_models)) {
+            cfg.models_dir = sdcpp_models.string();
+        } else {
+            fs::create_directories(def_models, ec);
+            cfg.models_dir = def_models.string();
+        }
+    }
+    if (cfg.loras_dir.empty()) {
+        const fs::path def_loras = root / "loras";
+        const fs::path sdcpp_loras = home / "stable-diffusion-cpp" / "lora-models";
+        if (fs::exists(def_loras, ec) && !fs::is_empty(def_loras, ec)) {
+            cfg.loras_dir = def_loras.string();
+        } else if (fs::exists(sdcpp_loras, ec)) {
+            cfg.loras_dir = sdcpp_loras.string();
+        } else {
+            fs::create_directories(def_loras, ec);
+            cfg.loras_dir = def_loras.string();
+        }
+    }
+    if (cfg.gallery_dir.empty()) {
+        const fs::path def_gal = root / "gallery";
+        fs::create_directories(def_gal, ec);
+        cfg.gallery_dir = def_gal.string();
+    }
+}
+
+void load_config_file(const std::filesystem::path& path, ServerConfig& cfg) {
+    std::ifstream in(path);
+    if (!in) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    JsonValue root;
+    std::string err;
+    JsonParser parser(ss.str());
+    if (!parser.parse(root, err) || root.kind != JsonValue::Kind::Object) return;
+    if (auto s = root.str("host"); !s.empty()) cfg.host = s;
+    const int p = root.integer("port", 0);
+    if (p >= 1 && p <= 65535) cfg.port = p;
+    if (auto s = root.str("model"); !s.empty()) cfg.model_path = s;
+    if (auto s = root.str("vae"); !s.empty()) cfg.vae_path = s;
+    if (auto s = root.str("sdxl_vae"); !s.empty()) cfg.sdxl_vae_path = s;
+    if (auto s = root.str("flux_vae"); !s.empty()) cfg.flux_vae_path = s;
+    if (auto s = root.str("t5"); !s.empty()) cfg.t5_path = s;
+    if (auto s = root.str("clip"); !s.empty()) cfg.clip_path = s;
+    if (auto s = root.str("spiece"); !s.empty()) cfg.spiece_path = s;
+    if (auto s = root.str("bpe"); !s.empty()) cfg.bpe_path = s;
+    if (auto s = root.str("models_dir"); !s.empty()) cfg.models_dir = s;
+    if (auto s = root.str("loras_dir"); !s.empty()) cfg.loras_dir = s;
+    if (auto s = root.str("gallery_dir"); !s.empty()) cfg.gallery_dir = s;
+    if (auto s = root.str("hmb"); !s.empty()) cfg.hmb_path = s;
+    if (auto s = root.str("esrgan"); !s.empty()) cfg.esrgan_path = s;
+    const int tile = root.integer("tile", 0);
+    if (tile >= 32) cfg.vae_tile = tile;
+}
+
+void apply_env_overrides(ServerConfig& cfg) {
+    auto env_str = [](const char* key, std::string& dst) {
+        if (const char* v = std::getenv(key); v && *v) dst = v;
+    };
+    env_str("HAVEN_DIFF_HOST", cfg.host);
+    if (const char* p = std::getenv("HAVEN_DIFF_PORT"); p && *p) {
+        const int pv = std::atoi(p);
+        if (pv >= 1 && pv <= 65535) cfg.port = pv;
+    }
+    env_str("HAVEN_DIFF_MODEL", cfg.model_path);
+    env_str("HAVEN_DIFF_VAE", cfg.vae_path);
+    env_str("HAVEN_DIFF_SDXL_VAE", cfg.sdxl_vae_path);
+    env_str("HAVEN_DIFF_FLUX_VAE", cfg.flux_vae_path);
+    env_str("HAVEN_DIFF_T5", cfg.t5_path);
+    env_str("HAVEN_DIFF_CLIP", cfg.clip_path);
+    env_str("HAVEN_DIFF_SPIECE", cfg.spiece_path);
+    env_str("HAVEN_DIFF_BPE", cfg.bpe_path);
+    env_str("HAVEN_DIFF_MODELS_DIR", cfg.models_dir);
+    env_str("HAVEN_DIFF_LORAS_DIR", cfg.loras_dir);
+    env_str("HAVEN_DIFF_GALLERY_DIR", cfg.gallery_dir);
+    env_str("HAVEN_DIFF_HMB", cfg.hmb_path);
+    env_str("HAVEN_DIFF_ESRGAN", cfg.esrgan_path);
+}
+
+bool save_config_file(const std::filesystem::path& path, const ServerConfig& cfg) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return false;
+    out << "{\n"
+        << "  \"host\": \"" << json_escape(cfg.host) << "\",\n"
+        << "  \"port\": " << cfg.port << ",\n"
+        << "  \"models_dir\": \"" << json_escape(cfg.models_dir) << "\",\n"
+        << "  \"loras_dir\": \"" << json_escape(cfg.loras_dir) << "\",\n"
+        << "  \"gallery_dir\": \"" << json_escape(cfg.gallery_dir) << "\"";
+    if (!cfg.model_path.empty()) out << ",\n  \"model\": \"" << json_escape(cfg.model_path) << "\"";
+    if (!cfg.sdxl_vae_path.empty()) out << ",\n  \"sdxl_vae\": \"" << json_escape(cfg.sdxl_vae_path) << "\"";
+    if (!cfg.flux_vae_path.empty()) out << ",\n  \"flux_vae\": \"" << json_escape(cfg.flux_vae_path) << "\"";
+    if (!cfg.hmb_path.empty()) out << ",\n  \"hmb\": \"" << json_escape(cfg.hmb_path) << "\"";
+    if (!cfg.esrgan_path.empty()) out << ",\n  \"esrgan\": \"" << json_escape(cfg.esrgan_path) << "\"";
+    out << "\n}\n";
+    return static_cast<bool>(out);
+}
+
+void open_studio_in_browser(const std::string& host, int port) {
+    const std::string open_host = (host.empty() || host == "0.0.0.0" || host == "::") ? "127.0.0.1" : host;
+    const std::string url = "http://" + open_host + ":" + std::to_string(port) + "/";
+#ifdef _WIN32
+    ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execlp("open", "open", url.c_str(), static_cast<char*>(nullptr));
+        _exit(0);
+    }
+#else
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char*>(nullptr));
+        _exit(0);
+    }
+#endif
+}
 
 struct ProgressEvent {
     uint64_t seq = 0;
@@ -470,6 +652,26 @@ public:
             ext_vae_archive_ = haven_diff::WeightArchive::open(cfg_.vae_path, error);
             if (!ext_vae_archive_) return false;
         }
+        if (cfg_.sdxl_vae_path.empty() && !cfg_.models_dir.empty()) {
+            const std::vector<fs::path> vae_dirs = {
+                fs::path(cfg_.models_dir),
+                fs::path(cfg_.models_dir) / "vae",
+                fs::path(cfg_.models_dir).parent_path() / "vae",
+            };
+            for (const auto& vd : vae_dirs) {
+                if (!fs::exists(vd, ec) || !fs::is_directory(vd, ec)) continue;
+                for (const auto& e : fs::directory_iterator(vd, ec)) {
+                    if (!e.is_regular_file(ec)) continue;
+                    const std::string fn = to_lower(e.path().filename().string());
+                    if ((fn.find("sdxl") != std::string::npos && fn.find("vae") != std::string::npos) &&
+                        (ends_with_ci(fn, ".safetensors") || ends_with_ci(fn, ".gguf"))) {
+                        cfg_.sdxl_vae_path = e.path().string();
+                        break;
+                    }
+                }
+                if (!cfg_.sdxl_vae_path.empty()) break;
+            }
+        }
         if (!cfg_.sdxl_vae_path.empty()) {
             sdxl_vae_archive_ = haven_diff::WeightArchive::open(cfg_.sdxl_vae_path, error);
             if (!sdxl_vae_archive_) return false;
@@ -494,8 +696,24 @@ public:
             if (!ok_sp) return false;
         }
 
+        if (cfg_.model_path.empty() && !cfg_.models_dir.empty()) {
+            const auto discovered = scan_models();
+            for (const auto& [name, path] : discovered) {
+                const std::string lo = to_lower(name);
+                if (lo.find("vae") != std::string::npos || lo.find("taesd") != std::string::npos ||
+                    lo.find("t5") != std::string::npos || lo.find("clip_l") != std::string::npos) {
+                    continue;
+                }
+                cfg_.model_path = path;
+                break;
+            }
+        }
+
         if (!cfg_.model_path.empty()) {
-            if (!load_checkpoint_locked(cfg_.model_path, error)) return false;
+            if (!load_checkpoint_locked(cfg_.model_path, error)) {
+                std::cerr << "  Model Warn : " << error << "\n";
+                error.clear();
+            }
         }
         return true;
     }
@@ -640,6 +858,9 @@ public:
            << "\"busy\":" << (busy_ ? "true" : "false") << ","
            << "\"total_generations\":" << total_generations_ << ","
            << "\"uptime_sec\":" << uptime << ","
+           << "\"models_dir\":\"" << json_escape(cfg_.models_dir) << "\","
+           << "\"loras_dir\":\"" << json_escape(cfg_.loras_dir) << "\","
+           << "\"gallery_dir\":\"" << json_escape(cfg_.gallery_dir) << "\","
            << "\"step\":" << prog_.step << ","
            << "\"total_steps\":" << prog_.total_steps << ","
            << "\"status\":\"" << json_escape(prog_.status) << "\"}";
@@ -1419,11 +1640,36 @@ void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const st
 
 int main(int argc, char** argv) {
     ServerConfig cfg;
+    const auto cfg_path = default_config_path();
+    load_config_file(cfg_path, cfg);
+    apply_env_overrides(cfg);
+
     for (int i = 1; i < argc; ++i) {
         const std::string opt = argv[i];
+        if (opt == "--version" || opt == "-v") {
+            auto backend = haven_diff::create_cpu_backend();
+            std::cout << "haven-diff-server 0.7.0 | Backend=" << backend->name()
+                      << " | AVX2=" << (haven_diff::compute::has_avx2_runtime() ? "yes" : "no") << "\n";
+            return 0;
+        }
+        if (opt == "--license") {
+            std::cout << "Haven Diffusion (haven-diff-server v0.7.0)\n"
+                      << "Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.\n"
+                      << "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial\n"
+                      << "Multi-licensed under:\n"
+                      << "  1. GNU Affero General Public License v3.0 (AGPLv3) — LICENSE\n"
+                      << "  2. Haven Diffusion Commercial License — COMMERCIAL_LICENSE.md\n"
+                      << "  3. Haven Diffusion Resell, Marketplace & OEM License — RESELL_COMMERCIAL_LICENSE.md\n"
+                      << "Images you generate and checkpoints you supply are always 100% yours.\n"
+                      << "Repository: https://github.com/ssfdre38/haven-diffusion\n";
+            return 0;
+        }
         if (opt == "--help" || opt == "-h") {
             std::cout << "haven-diff-server v0.7.0 — Clean-Room Sovereign Diffusion HTTP/SSE Server\n"
                       << "Usage: haven-diff-server [options]\n"
+                      << "  --version | --license       Print version/backend or multi-license summary\n"
+                      << "  --open                      Open Haven Diffusion Studio automatically in default browser\n"
+                      << "  --save-config               Persist host/port/folders to " << cfg_path.string() << "\n"
                       << "  --host <127.0.0.1>          Bind address\n"
                       << "  --port <1234>               Listening TCP port\n"
                       << "  --model <ckpt>              Default checkpoint (SD1.5 / SDXL / Flux / HavenBundle)\n"
@@ -1438,10 +1684,12 @@ int main(int argc, char** argv) {
                       << "  --loras-dir <dir>           Directory to scan for live Multi-LoRA overlays\n"
                       << "  --hmb <vault.hmb>           Optional HAVENMEM v2 vault for /v1/nb/plan\n"
                       << "  --esrgan <model>            Optional RRDBNet ESRGAN Safetensors/GGUF upscaler\n"
-                      << "  --gallery-dir <dir>         Output PNG gallery folder (default: haven_gallery)\n"
+                      << "  --gallery-dir <dir>         Output PNG gallery folder (default: ~/HavenDiffusion/gallery)\n"
                       << "  --tile <64>                 Latent VAE tile size (default: 64)\n";
             return 0;
         }
+        if (opt == "--open") { cfg.open_browser = true; continue; }
+        if (opt == "--save-config") { cfg.save_config = true; continue; }
         if (i + 1 >= argc) break;
         if (opt == "--host") cfg.host = argv[++i];
         else if (opt == "--port") cfg.port = std::atoi(argv[++i]);
@@ -1461,12 +1709,21 @@ int main(int argc, char** argv) {
         else if (opt == "--tile") cfg.vae_tile = std::atoi(argv[++i]);
     }
 
+    apply_default_user_dirs(cfg);
+    if (cfg.save_config) {
+        if (save_config_file(cfg_path, cfg)) {
+            std::cout << "  Config     : Saved -> " << cfg_path.string() << "\n";
+        }
+    }
+
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         std::cerr << "WSAStartup failed\n";
         return 1;
     }
+#else
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
 
     std::signal(SIGINT, handle_signal);
@@ -1513,10 +1770,16 @@ int main(int argc, char** argv) {
 
     g_listen_sock.store(srv);
     std::cout << "  Listening  : http://" << cfg.host << ":" << cfg.port << "/\n"
+              << "  Models Dir : " << cfg.models_dir << "\n"
+              << "  LoRAs Dir  : " << cfg.loras_dir << "\n"
               << "  Gallery    : " << cfg.gallery_dir << "\n"
               << "  Endpoints  : GET / | /health | /api/telemetry | /api/events | /api/models | /api/loras | /api/gallery\n"
               << "               POST /v1/images/generations | /v1/nb/plan | /v1/nb/generate | /v1/haven/prewarm | /api/upscale\n"
               << std::flush;
+
+    if (cfg.open_browser) {
+        open_studio_in_browser(cfg.host, cfg.port);
+    }
 
     while (g_running.load()) {
         sockaddr_in cli{};

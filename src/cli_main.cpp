@@ -898,7 +898,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::cout << "haven-diff-cli v0.7.0 (clean-room C++20)\n"
                   << "Usage:\n"
-                  << "  haven-diff-cli --version\n"
+                  << "  haven-diff-cli --version | --license\n"
                   << "  haven-diff-cli --bench\n"
                   << "  haven-diff-cli --inspect <path-to-safetensors-or-gguf>\n"
                   << "  haven-diff-cli --hmb-search <vault.hmb> \"<query>\"\n"
@@ -915,10 +915,22 @@ int main(int argc, char** argv) {
     }
 
     const std::string arg1 = argv[1];
-    if (arg1 == "--version") {
+    if (arg1 == "--version" || arg1 == "-v") {
         auto backend = haven_diff::create_cpu_backend();
         std::cout << "haven-diff-cli 0.7.0 | Backend=" << backend->name()
                   << " | AVX2=" << (haven_diff::compute::has_avx2_runtime() ? "yes" : "no") << "\n";
+        return 0;
+    }
+    if (arg1 == "--license") {
+        std::cout << "Haven Diffusion (haven-diff-cli v0.7.0)\n"
+                  << "Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved.\n"
+                  << "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial\n"
+                  << "Multi-licensed under:\n"
+                  << "  1. GNU Affero General Public License v3.0 (AGPLv3) — LICENSE\n"
+                  << "  2. Haven Diffusion Commercial License — COMMERCIAL_LICENSE.md\n"
+                  << "  3. Haven Diffusion Resell, Marketplace & OEM License — RESELL_COMMERCIAL_LICENSE.md\n"
+                  << "Images you generate and checkpoints you supply are always 100% yours.\n"
+                  << "Repository: https://github.com/ssfdre38/haven-diffusion\n";
         return 0;
     }
 

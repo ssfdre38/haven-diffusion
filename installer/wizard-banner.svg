@@ -1,0 +1,125 @@
+<!-- Copyright (C) 2026 Daniel Elliott / Barrer Software. All rights reserved. -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 394 754" width="394" height="754" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="394" y2="754" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0D14"/>
+      <stop offset="48%" stop-color="#0E101A"/>
+      <stop offset="100%" stop-color="#07080F"/>
+    </linearGradient>
+    <radialGradient id="glowTop" cx="197" cy="232" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6A2B" stop-opacity="0.30"/>
+      <stop offset="52%" stop-color="#8B5CF6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0B0D14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBottom" cx="310" cy="640" r="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#FF6A2B" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#07080F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="394" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F43"/>
+      <stop offset="52%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="edgeRule" x1="0" y1="0" x2="0" y2="754" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6A2B" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#8B5CF6" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="wave1" x1="0" y1="510" x2="394" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6A2B" stop-opacity="0.26"/>
+      <stop offset="50%" stop-color="#FF9F43" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.30"/>
+    </linearGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#94A3B8" stroke-opacity="0.055" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="hdBg" x1="80" y1="40" x2="432" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E182A"/>
+      <stop offset="52%" stop-color="#11101C"/>
+      <stop offset="100%" stop-color="#090A12"/>
+    </linearGradient>
+    <linearGradient id="hdRim" x1="64" y1="64" x2="448" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF9F43"/>
+      <stop offset="48%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <radialGradient id="hdGlow" cx="256" cy="236" r="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6A2B" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#FF9F43" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#11101C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hdSparkL" x1="256" y1="104" x2="176" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7ED"/>
+      <stop offset="42%" stop-color="#FDBA74"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="hdSparkR" x1="256" y1="104" x2="338" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFEDD5"/>
+      <stop offset="45%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="hdBase" x1="142" y1="364" x2="370" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="50%" stop-color="#FF6A2B"/>
+      <stop offset="100%" stop-color="#FF9F43"/>
+    </linearGradient>
+    <filter id="hdBlur" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect width="394" height="754" fill="url(#bg)"/>
+  <rect width="394" height="754" fill="url(#grid)"/>
+  <rect width="394" height="754" fill="url(#glowTop)"/>
+  <rect width="394" height="754" fill="url(#glowBottom)"/>
+  <rect x="0" y="0" width="394" height="5" fill="url(#accentBar)"/>
+  <rect x="392" y="0" width="2" height="754" fill="url(#edgeRule)"/>
+
+  <path d="M -20 538 C 75 496, 175 592, 278 548 C 330 526, 366 516, 414 532" stroke="url(#wave1)" stroke-width="2.2" fill="none"/>
+  <path d="M -20 558 C 90 524, 182 612, 294 566 C 344 546, 376 538, 414 550" stroke="#A78BFA" stroke-opacity="0.18" stroke-width="1.4" fill="none"/>
+
+  <g transform="translate(49, 44)">
+    <rect x="0" y="0" width="296" height="32" rx="16" fill="#131622" fill-opacity="0.9" stroke="#334155" stroke-width="1.2"/>
+    <circle cx="22" cy="16" r="4.5" fill="#FF6A2B"/>
+    <text x="156" y="20.5" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="2.4" fill="#CBD5E1">GREY LIQUID LABS</text>
+  </g>
+
+  <g transform="translate(97, 118) scale(0.39)">
+    <path d="M 234 31 Q 256 18 278 31 L 434 121 Q 456 134 456 160 L 456 352 Q 456 378 434 391 L 278 481 Q 256 494 234 481 L 78 391 Q 56 378 56 352 L 56 160 Q 56 134 78 121 Z"
+          fill="url(#hdBg)" stroke="url(#hdRim)" stroke-width="20" stroke-linejoin="round"/>
+    <path d="M 238 50 Q 256 40 274 50 L 418 133 Q 436 144 436 164 L 436 348 Q 436 368 418 379 L 274 462 Q 256 472 238 462 L 94 379 Q 76 368 76 348 L 76 164 Q 76 144 94 133 Z"
+          fill="url(#hdGlow)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="3"/>
+    <circle cx="256" cy="236" r="118" stroke="url(#hdRim)" stroke-width="6" stroke-opacity="0.45" stroke-dasharray="18 12"/>
+    <g filter="url(#hdBlur)">
+      <path d="M 256 96 C 234 176 202 208 122 236 C 202 264 234 296 256 376 Z" fill="url(#hdSparkL)"/>
+      <path d="M 256 96 C 278 176 310 208 390 236 C 310 264 278 296 256 376 Z" fill="url(#hdSparkR)"/>
+      <path d="M 256 164 L 296 236 L 256 308 L 216 236 Z" fill="#FFF7ED" fill-opacity="0.92"/>
+      <circle cx="256" cy="236" r="20" fill="#FFFFFF"/>
+    </g>
+    <rect x="148" y="388" width="216" height="14" rx="7" fill="url(#hdBase)" opacity="0.9"/>
+    <rect x="184" y="412" width="144" height="8" rx="4" fill="#A78BFA" opacity="0.55"/>
+  </g>
+
+  <text x="197" y="368" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="31" font-weight="800" letter-spacing="-0.5" fill="#F8FAFC">Haven Diffusion</text>
+  <text x="197" y="396" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13.5" font-weight="600" letter-spacing="0.3" fill="#FF9F43">Clean-Room ISO C++20 Engine &amp; Studio</text>
+
+  <g transform="translate(37, 424)">
+    <rect x="0" y="0" width="320" height="32" rx="8" fill="#141422" stroke="#3D2A24" stroke-width="1.1"/>
+    <text x="160" y="20.5" text-anchor="middle" font-family="Consolas, monospace" font-size="11.5" font-weight="700" fill="#FDBA74">SD1.5 • SDXL • FLUX.1 • T5-XXL • HAVENDIT</text>
+  </g>
+  <g transform="translate(37, 466)">
+    <rect x="0" y="0" width="320" height="30" rx="8" fill="#121526" stroke="#4C1D95" stroke-opacity="0.65" stroke-width="1.1"/>
+    <text x="160" y="19.5" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" fill="#C4B5FD">Zero Dependencies • AVX2 + Multi-LoRA + WebUI</text>
+  </g>
+
+  <g transform="translate(34, 616)">
+    <rect x="0" y="0" width="326" height="1.5" fill="url(#accentBar)" fill-opacity="0.78"/>
+    <text x="163" y="30" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="13.5" font-weight="800" letter-spacing="2.2" fill="#E2E8F0">BARRER SOFTWARE</text>
+    <text x="163" y="51" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.8" fill="#94A3B8">Grey Liquid Labs • Sovereign AI Division</text>
+    <text x="163" y="75" text-anchor="middle" font-family="Consolas, monospace" font-size="12" font-weight="600" fill="#FF9F43">grey-liquid.com</text>
+    <text x="163" y="98" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="10" font-weight="600" letter-spacing="0.6" fill="#64748B">AGPLv3  |  Commercial  |  Resell</text>
+  </g>
+</svg>

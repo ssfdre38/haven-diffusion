@@ -1,0 +1,348 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version label (e.g. v0.7.0)'
+        required: false
+        default: 'v0.7.0'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify License Shield, Installer Scripts & SPDX Headers
+        run: |
+          for doc in LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md assets/haven-diffusion.svg assets/haven-diffusion.ico installer/HavenDiffusion.iss installer/INSTALLER_LICENSE.txt installer/build-installer-license.ps1 installer/wizard-banner.png installer/wizard-small.png installer/linux/build-deb.sh installer/linux/build-rpm.sh installer/macos/build-macos-bundle.sh scripts/install.ps1 scripts/install.sh; do
+            test -f "$doc" || { echo "Missing mandatory file: $doc"; exit 1; }
+          done
+          bash -n scripts/install.sh
+          bash -n installer/linux/haven-diffusion-studio
+          bash -n installer/linux/build-deb.sh
+          bash -n installer/linux/build-rpm.sh
+          bash -n installer/macos/build-macos-bundle.sh
+          while IFS= read -r srcfile; do
+            head -n 3 "$srcfile" | grep -q "Copyright (C) 2026 Daniel Elliott / Barrer Software" || { echo "Missing Copyright header in $srcfile"; exit 1; }
+            head -n 3 "$srcfile" | grep -q "SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-HavenDiffusion-Commercial" || { echo "Missing SPDX header in $srcfile"; exit 1; }
+          done < <(git ls-files '*.hpp' '*.cpp')
+      - name: Build & Run CTest
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+  package-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-openmp
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Resolve Version Tag
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v0.7.0" }
+          $verNum = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ver=$verNum" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Build & Test Windows x64 Binaries (AVX2/FMA/F16C + OpenMP)
+        shell: msys2 {0}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          mkdir -p dist-stage
+          cp build/haven-diff-server.exe build/haven-diff-cli.exe dist-stage/
+          # Bundle every non-system UCRT64 runtime DLL next to the binaries so zero external redistributables are needed
+          for exe in dist-stage/haven-diff-server.exe dist-stage/haven-diff-cli.exe; do
+            ldd "$exe" | awk '/\/ucrt64\/bin\//{print $3}' | while IFS= read -r dll; do
+              [ -f "$dll" ] && cp -u "$dll" dist-stage/
+            done
+          done
+          ls -lh dist-stage/
+      - name: Package Portable ZIP & Dark Inno Setup Installer
+        shell: pwsh
+        env:
+          SIGN_CERT_PFX_BASE64: ${{ secrets.SIGN_CERT_PFX_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $verNum = "${{ steps.ver.outputs.ver }}"
+          $stage = Join-Path $env:RUNNER_TEMP "HavenDiffusion-$tag-win-x64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          Copy-Item "dist-stage\*" "$stage\" -Force
+          Copy-Item "assets\haven-diffusion.ico" "$stage\" -Force
+          foreach ($doc in @("README.md", "LICENSE", "NOTICE", "COMMERCIAL_LICENSE.md", "RESELL_COMMERCIAL_LICENSE.md")) {
+            Copy-Item $doc "$stage\" -Force
+          }
+
+          # Verify binaries run completely standalone on a clean Windows System32-only PATH
+          $oldPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          try {
+            & "$stage\haven-diff-cli.exe" --version
+            & "$stage\haven-diff-server.exe" --version
+            & "$stage\haven-diff-server.exe" --license
+          } finally {
+            $env:PATH = $oldPath
+          }
+
+          $pfxPath = $null
+          $signtool = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "barrer-codesign.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:SIGN_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found" }
+          }
+          function Sign-Artifact([string]$TargetPath) {
+            if (-not $pfxPath -or -not $signtool) { return }
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:SIGN_CERT_PASSWORD $TargetPath
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $TargetPath" }
+          }
+
+          Sign-Artifact "$stage\haven-diff-server.exe"
+          Sign-Artifact "$stage\haven-diff-cli.exe"
+
+          $zipName = "HavenDiffusion-$tag-win-x64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP $zipName
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
+
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --version=6.7.1 -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & "installer\build-installer-license.ps1"
+          & $iscc "/DAppVersion=$verNum" "/DStageDir=$stage" "/DOutDir=$env:RUNNER_TEMP" "installer\HavenDiffusion.iss"
+          $setupName = "HavenDiffusion-Setup-v$verNum-win-x64.exe"
+          $setupPath = Join-Path $env:RUNNER_TEMP $setupName
+          if (-not (Test-Path $setupPath)) { throw "Expected installer not found: $setupPath" }
+          Sign-Artifact $setupPath
+          if ($pfxPath -and (Test-Path $pfxPath)) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Out-File -FilePath "$setupPath.sha256" -Encoding ascii -NoNewline
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-win-x64
+          path: |
+            ${{ runner.temp }}/HavenDiffusion-*.zip
+            ${{ runner.temp }}/HavenDiffusion-*.zip.sha256
+            ${{ runner.temp }}/HavenDiffusion-Setup-*.exe
+            ${{ runner.temp }}/HavenDiffusion-Setup-*.exe.sha256
+
+  package-linux-deb:
+    needs: verify
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Install Build & Packaging Toolchain
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build dpkg-dev git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Resolve Version Tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="${{ inputs.tag }}"; fi
+          TAG="${TAG:-v0.7.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build, Test & Package Ubuntu/Debian .deb + Portable .tar.gz
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.ver }}"
+          OUT="${RUNNER_TEMP}/dist-deb"
+          mkdir -p "$OUT"
+
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli --version
+          ./build/haven-diff-server --version
+
+          bash installer/linux/build-deb.sh "$VER" "$PWD/build" "$OUT" amd64
+          dpkg-deb --info "${OUT}/haven-diffusion_${VER}_amd64.deb"
+
+          STAGE="${RUNNER_TEMP}/HavenDiffusion-${TAG}-linux-x64"
+          mkdir -p "$STAGE"
+          cp build/haven-diff-server build/haven-diff-cli "$STAGE/"
+          cp installer/linux/haven-diffusion-studio "$STAGE/"
+          chmod +x "$STAGE/haven-diff-server" "$STAGE/haven-diff-cli" "$STAGE/haven-diffusion-studio"
+          cp assets/haven-diffusion.svg "$STAGE/"
+          cp README.md LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md "$STAGE/"
+          TAR_NAME="HavenDiffusion-${TAG}-linux-x64.tar.gz"
+          tar -C "${RUNNER_TEMP}" -czf "${OUT}/${TAR_NAME}" "HavenDiffusion-${TAG}-linux-x64"
+
+          (cd "$OUT" && sha256sum "haven-diffusion_${VER}_amd64.deb" > "haven-diffusion_${VER}_amd64.deb.sha256")
+          (cd "$OUT" && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          ls -lh "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-deb
+          path: |
+            ${{ runner.temp }}/dist-deb/*.deb
+            ${{ runner.temp }}/dist-deb/*.deb.sha256
+            ${{ runner.temp }}/dist-deb/*.tar.gz
+            ${{ runner.temp }}/dist-deb/*.tar.gz.sha256
+
+  package-linux-rpm:
+    needs: verify
+    runs-on: ubuntu-latest
+    container: almalinux:9
+    steps:
+      - name: Install Red Hat / AlmaLinux 9 Build & RPM Toolchain
+        run: |
+          dnf install -y gcc-c++ cmake make rpm-build git ca-certificates findutils
+      - uses: actions/checkout@v4
+      - name: Resolve Version Tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="${{ inputs.tag }}"; fi
+          TAG="${TAG:-v0.7.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build, Test & Package Red Hat / Fedora / Rocky / Alma .rpm
+        run: |
+          VER="${{ steps.ver.outputs.ver }}"
+          OUT="${RUNNER_TEMP}/dist-rpm"
+          mkdir -p "$OUT"
+
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli --version
+          ./build/haven-diff-server --version
+
+          bash installer/linux/build-rpm.sh "$VER" "$PWD/build" "$OUT" x86_64
+          rpm -qip "${OUT}/haven-diffusion-${VER}-1.x86_64.rpm"
+          (cd "$OUT" && sha256sum "haven-diffusion-${VER}-1.x86_64.rpm" > "haven-diffusion-${VER}-1.x86_64.rpm.sha256")
+          ls -lh "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-rpm
+          path: |
+            ${{ runner.temp }}/dist-rpm/*.rpm
+            ${{ runner.temp }}/dist-rpm/*.rpm.sha256
+
+  package-macos:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenMP & SVG Rasterizer
+        run: brew install libomp librsvg
+      - name: Resolve Version Tag
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="${{ inputs.tag }}"; fi
+          TAG="${TAG:-v0.7.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build, Test & Package macOS .dmg, .pkg & .tar.gz (${{ matrix.arch }})
+        run: |
+          VER="${{ steps.ver.outputs.ver }}"
+          OUT="${RUNNER_TEMP}/dist-macos-${{ matrix.arch }}"
+          mkdir -p "$OUT"
+
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
+          ./build/haven-diff-cli --version
+          ./build/haven-diff-server --version
+
+          bash installer/macos/build-macos-bundle.sh "$VER" "$PWD/build" "$OUT" "${{ matrix.arch }}"
+          for f in "$OUT"/*.dmg "$OUT"/*.pkg "$OUT"/*.tar.gz; do
+            (cd "$OUT" && shasum -a 256 "$(basename "$f")" > "${f}.sha256")
+          done
+          ls -lh "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.dmg
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.dmg.sha256
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.pkg
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.pkg.sha256
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.tar.gz
+            ${{ runner.temp }}/dist-macos-${{ matrix.arch }}/*.tar.gz.sha256
+
+  publish-release:
+    needs: [package-windows, package-linux-deb, package-linux-rpm, package-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate GitHub Sigstore Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.dmg
+            dist/*.pkg
+            dist/*.tar.gz
+      - name: Assemble SHA256SUMS.txt & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          for f in dist/*.sha256; do
+            cat "$f"
+            echo ""
+          done | sort -k2 > dist/SHA256SUMS.txt
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          ASSETS=(dist/*.exe dist/*.zip dist/*.deb dist/*.rpm dist/*.dmg dist/*.pkg dist/*.tar.gz dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Haven Diffusion ${TAG}" \
+              --generate-notes
+          fi

@@ -290,6 +290,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
       <div class="empty" id="emptyState">
         <p style="font-size:15px;color:var(--text);font-weight:600;margin:0 0 6px">Haven Diffusion Studio</p>
         <p style="margin:0">Zero-dependency ISO C++20 sovereign inference engine with AVX2/FMA kernels, live multi-LoRA overlay, HAVENMEM v2 recall, and RegionalPredictor.</p>
+        <p id="setupHint" style="margin:10px 0 0;font-size:12px;color:var(--ember2);display:none"></p>
       </div>
       <img id="resultImg" alt="Generated Output">
     </div>
@@ -416,6 +417,15 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
       $("modelPill").title = mTxt;
       $("backendPill").textContent = "Backend: " + (t.backend || "CPU");
       $("hmbPill").textContent = "HMB: " + (t.hmb_memories || 0);
+      const hint = $("setupHint");
+      if (hint) {
+        if (!t.model_loaded && t.models_dir) {
+          hint.style.display = "block";
+          hint.textContent = "No checkpoint loaded yet — drop any SD1.5, SDXL, Flux.1, or DiffusionForge .safetensors/.gguf model into: " + t.models_dir + " (then refresh or pick from Checkpoint)";
+        } else {
+          hint.style.display = "none";
+        }
+      }
     } catch (_) {}
   }
 
@@ -514,6 +524,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
       const d = await r.json();
       $("progLabel").textContent = d.ok ? ("Prewarmed: " + d.model_name) : ("Prewarm failed: " + d.error);
       refreshTelemetry();
+      refreshLists();
     } finally { setBusy(false, "Ready"); }
   };
 
