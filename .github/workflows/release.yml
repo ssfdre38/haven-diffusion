@@ -181,7 +181,7 @@ jobs:
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           VER="${{ steps.ver.outputs.ver }}"
-          OUT="${RUNNER_TEMP}/dist-deb"
+          OUT="$PWD/dist-deb"
           mkdir -p "$OUT"
 
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -193,15 +193,15 @@ jobs:
           bash installer/linux/build-deb.sh "$VER" "$PWD/build" "$OUT" amd64
           dpkg-deb --info "${OUT}/haven-diffusion_${VER}_amd64.deb"
 
-          STAGE="${RUNNER_TEMP}/HavenDiffusion-${TAG}-linux-x64"
-          mkdir -p "$STAGE"
+          STAGE="/tmp/HavenDiffusion-${TAG}-linux-x64"
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
           cp build/haven-diff-server build/haven-diff-cli "$STAGE/"
           cp installer/linux/haven-diffusion-studio "$STAGE/"
           chmod +x "$STAGE/haven-diff-server" "$STAGE/haven-diff-cli" "$STAGE/haven-diffusion-studio"
           cp assets/haven-diffusion.svg "$STAGE/"
           cp README.md LICENSE NOTICE COMMERCIAL_LICENSE.md RESELL_COMMERCIAL_LICENSE.md "$STAGE/"
           TAR_NAME="HavenDiffusion-${TAG}-linux-x64.tar.gz"
-          tar -C "${RUNNER_TEMP}" -czf "${OUT}/${TAR_NAME}" "HavenDiffusion-${TAG}-linux-x64"
+          tar -C /tmp -czf "${OUT}/${TAR_NAME}" "HavenDiffusion-${TAG}-linux-x64"
 
           (cd "$OUT" && sha256sum "haven-diffusion_${VER}_amd64.deb" > "haven-diffusion_${VER}_amd64.deb.sha256")
           (cd "$OUT" && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
@@ -210,10 +210,10 @@ jobs:
         with:
           name: release-linux-deb
           path: |
-            ${{ runner.temp }}/dist-deb/*.deb
-            ${{ runner.temp }}/dist-deb/*.deb.sha256
-            ${{ runner.temp }}/dist-deb/*.tar.gz
-            ${{ runner.temp }}/dist-deb/*.tar.gz.sha256
+            dist-deb/*.deb
+            dist-deb/*.deb.sha256
+            dist-deb/*.tar.gz
+            dist-deb/*.tar.gz.sha256
 
   package-linux-rpm:
     needs: verify
@@ -235,7 +235,7 @@ jobs:
       - name: Build, Test & Package Red Hat / Fedora / Rocky / Alma .rpm
         run: |
           VER="${{ steps.ver.outputs.ver }}"
-          OUT="${RUNNER_TEMP}/dist-rpm"
+          OUT="$PWD/dist-rpm"
           mkdir -p "$OUT"
 
           cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -252,8 +252,8 @@ jobs:
         with:
           name: release-linux-rpm
           path: |
-            ${{ runner.temp }}/dist-rpm/*.rpm
-            ${{ runner.temp }}/dist-rpm/*.rpm.sha256
+            dist-rpm/*.rpm
+            dist-rpm/*.rpm.sha256
 
   package-macos:
     needs: verify
@@ -332,10 +332,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          for f in dist/*.sha256; do
-            cat "$f"
-            echo ""
-          done | sort -k2 > dist/SHA256SUMS.txt
+          {
+            for f in dist/*.sha256; do
+              cat "$f"
+              echo ""
+            done
+          } | grep -v '^[[:space:]]*$' | sort -k2 > dist/SHA256SUMS.txt
           ls -lh dist/
           cat dist/SHA256SUMS.txt
           ASSETS=(dist/*.exe dist/*.zip dist/*.deb dist/*.rpm dist/*.dmg dist/*.pkg dist/*.tar.gz dist/SHA256SUMS.txt)
