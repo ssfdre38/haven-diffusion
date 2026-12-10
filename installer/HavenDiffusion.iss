@@ -79,7 +79,7 @@ Source: "{#StageDir}\RESELL_COMMERCIAL_LICENSE.md"; DestDir: "{app}"; Flags: ign
 
 [Icons]
 Name: "{group}\Haven Diffusion Studio"; Filename: "{app}\haven-diff-server.exe"; Parameters: "--open"; IconFilename: "{app}\haven-diffusion.ico"; Comment: "Launch Haven Diffusion Studio (Embedded WebUI + OpenAI HTTP/SSE Server)"
-Name: "{group}\Haven Diffusion Models Folder"; Filename: "{userprofile}\HavenDiffusion\models"; Comment: "Drop SD1.5, SDXL, Flux.1, or DiffusionForge .safetensors/.gguf models here"
+Name: "{group}\Haven Diffusion Models Folder"; Filename: "{%USERPROFILE}\HavenDiffusion\models"; Comment: "Drop SD1.5, SDXL, Flux.1, or DiffusionForge .safetensors/.gguf models here"
 Name: "{group}\Uninstall Haven Diffusion"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Haven Diffusion Studio"; Filename: "{app}\haven-diff-server.exe"; Parameters: "--open"; IconFilename: "{app}\haven-diffusion.ico"; Tasks: desktopicon
 
@@ -112,7 +112,7 @@ begin
   ServerPage.Add('Models Folder (leave default or paste existing folder):', False);
   ServerPage.Values[0] := '127.0.0.1';
   ServerPage.Values[1] := '1234';
-  ServerPage.Values[2] := ExpandConstant('{userprofile}\HavenDiffusion\models');
+  ServerPage.Values[2] := ExpandConstant('{%USERPROFILE}\HavenDiffusion\models');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -144,11 +144,11 @@ begin
   if BindHost = '' then BindHost := '127.0.0.1';
   BindPort := StrToIntDef(Trim(ServerPage.Values[1]), 1234);
   if (BindPort < 1) or (BindPort > 65535) then BindPort := 1234;
-  DefaultModels := ExpandConstant('{userprofile}\HavenDiffusion\models');
+  DefaultModels := ExpandConstant('{%USERPROFILE}\HavenDiffusion\models');
   ModelsDir := Trim(ServerPage.Values[2]);
   if ModelsDir = '' then ModelsDir := DefaultModels;
-  LorasDir := ExpandConstant('{userprofile}\HavenDiffusion\loras');
-  GalleryDir := ExpandConstant('{userprofile}\HavenDiffusion\gallery');
+  LorasDir := ExpandConstant('{%USERPROFILE}\HavenDiffusion\loras');
+  GalleryDir := ExpandConstant('{%USERPROFILE}\HavenDiffusion\gallery');
 
   ForceDirectories(ModelsDir);
   ForceDirectories(LorasDir);
