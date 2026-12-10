@@ -1,6 +1,9 @@
 #include "haven_diff/pipeline.hpp"
+#include "haven_diff/image_io.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <string>
 
@@ -8,10 +11,12 @@ namespace haven_diff {
 
 DiffusionSession::DiffusionSession(std::unique_ptr<ITextEncoder> text_encoder,
                                    std::unique_ptr<IDenoiser> denoiser,
-                                   std::unique_ptr<IVaeDecoder> vae_decoder)
+                                   std::unique_ptr<IVaeDecoder> vae_decoder,
+                                   std::unique_ptr<IVaeEncoder> vae_encoder)
     : text_encoder_(std::move(text_encoder)),
       denoiser_(std::move(denoiser)),
-      vae_decoder_(std::move(vae_decoder)) {}
+      vae_decoder_(std::move(vae_decoder)),
+      vae_encoder_(std::move(vae_encoder)) {}
 
 bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_image, std::string& error) {
     if (!text_encoder_ || !denoiser_ || !vae_decoder_) {
@@ -42,19 +47,76 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
     const int lat_c = denoiser_->latent_channels();
     const int lat_h = req.height / scale;
     const int lat_w = req.width / scale;
+    const size_t lat_hw = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
 
     TensorBuffer latent(DType::F32, {1, lat_c, lat_h, lat_w});
-    DeterministicRng rng(req.seed);
     const size_t lat_count = static_cast<size_t>(latent.shape().numel());
-    rng.fill_normal_f32(latent.f32_data(), lat_count);
+    DeterministicRng rng(req.seed);
+    std::vector<float> init_noise(lat_count);
+    rng.fill_normal_f32(init_noise.data(), lat_count);
 
     NoiseScheduler scheduler(req.sampler, req.steps, req.flow_shift);
     const auto& sched = scheduler.schedule();
-    const float sigma_init = static_cast<float>(sched.front().sigma);
+    const int total_steps = scheduler.steps();
     float* lat_ptr = latent.f32_data();
-    if (req.sampler != SamplerKind::RectifiedFlow) {
-        for (size_t i = 0; i < lat_count; ++i) {
-            lat_ptr[i] *= sigma_init;
+
+    int start_step = 0;
+    TensorBuffer orig_latent;
+    std::vector<float> lat_mask;
+    const bool is_img2img = req.init_image.valid();
+    const bool is_inpaint = is_img2img && req.mask_image.valid();
+
+    if (is_img2img) {
+        if (!vae_encoder_) {
+            error = "img2img/inpainting requires an IVaeEncoder attached to DiffusionSession";
+            return false;
+        }
+        ImageRgb8 resized = (req.init_image.width == req.width && req.init_image.height == req.height)
+            ? req.init_image
+            : resize_mitchell_rgb8(req.init_image, req.width, req.height);
+        if (!vae_encoder_->encode(resized, orig_latent, error)) {
+            return false;
+        }
+        if (static_cast<size_t>(orig_latent.shape().numel()) != lat_count) {
+            error = "Encoded init_image latent shape mismatch";
+            return false;
+        }
+        const float str = std::clamp(req.strength, 0.05f, 1.0f);
+        start_step = std::clamp(static_cast<int>(std::floor((1.0f - str) * static_cast<float>(total_steps))),
+                                0, total_steps - 1);
+
+        const float s0 = static_cast<float>(sched[static_cast<size_t>(start_step)].sigma);
+        const float* orig_p = orig_latent.f32_data();
+        if (req.sampler == SamplerKind::RectifiedFlow) {
+            for (size_t i = 0; i < lat_count; ++i) {
+                lat_ptr[i] = (1.0f - s0) * orig_p[i] + s0 * init_noise[i];
+            }
+        } else {
+            for (size_t i = 0; i < lat_count; ++i) {
+                lat_ptr[i] = orig_p[i] + s0 * init_noise[i];
+            }
+        }
+
+        if (is_inpaint) {
+            ImageRgb8 m_res = (req.mask_image.width == lat_w && req.mask_image.height == lat_h)
+                ? req.mask_image
+                : resize_mitchell_rgb8(req.mask_image, lat_w, lat_h);
+            lat_mask.resize(lat_hw);
+            for (size_t i = 0; i < lat_hw; ++i) {
+                const float lum = (static_cast<float>(m_res.pixels[i * 3 + 0]) +
+                                   static_cast<float>(m_res.pixels[i * 3 + 1]) +
+                                   static_cast<float>(m_res.pixels[i * 3 + 2])) * (1.0f / 765.0f);
+                lat_mask[i] = std::clamp(lum, 0.0f, 1.0f);
+            }
+        }
+    } else {
+        const float sigma_init = static_cast<float>(sched.front().sigma);
+        if (req.sampler == SamplerKind::RectifiedFlow) {
+            std::memcpy(lat_ptr, init_noise.data(), lat_count * sizeof(float));
+        } else {
+            for (size_t i = 0; i < lat_count; ++i) {
+                lat_ptr[i] = init_noise[i] * sigma_init;
+            }
         }
     }
 
@@ -70,10 +132,11 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
         prev_denoised = TensorBuffer(DType::F32, {1, lat_c, lat_h, lat_w});
     }
 
-    for (int step = 0; step < scheduler.steps(); ++step) {
+    const int eff_steps = total_steps - start_step;
+    for (int step = start_step; step < total_steps; ++step) {
         const auto& st = sched[static_cast<size_t>(step)];
         if (req.on_progress) {
-            const GenerationProgress prog{step, scheduler.steps(), st.sigma, st.timestep};
+            const GenerationProgress prog{step - start_step, eff_steps, st.sigma, st.timestep};
             if (!req.on_progress(prog)) {
                 error = "Generation cancelled by progress callback";
                 return false;
@@ -113,10 +176,28 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
                        &rng,
                        pred_type,
                        prev_denoised.raw_data() ? prev_denoised.f32_data() : nullptr);
+
+        // Inpainting mask blend: keep unmasked regions anchored to original latent trajectory
+        if (is_inpaint) {
+            const float sn = static_cast<float>(st.sigma_next);
+            const float* orig_p = orig_latent.f32_data();
+            for (int c = 0; c < lat_c; ++c) {
+                for (size_t px = 0; px < lat_hw; ++px) {
+                    const size_t idx = static_cast<size_t>(c) * lat_hw + px;
+                    const float m = lat_mask[px];
+                    const float orig_noised = (sn <= 1e-6f)
+                        ? orig_p[idx]
+                        : (req.sampler == SamplerKind::RectifiedFlow
+                            ? ((1.0f - sn) * orig_p[idx] + sn * init_noise[idx])
+                            : (orig_p[idx] + sn * init_noise[idx]));
+                    lat_ptr[idx] = m * lat_ptr[idx] + (1.0f - m) * orig_noised;
+                }
+            }
+        }
     }
 
     if (req.on_progress) {
-        req.on_progress(GenerationProgress{scheduler.steps(), scheduler.steps(), 0.0, 0.0});
+        req.on_progress(GenerationProgress{eff_steps, eff_steps, 0.0, 0.0});
     }
 
     return vae_decoder_->decode(latent, out_image, error);
@@ -144,96 +225,10 @@ bool save_ppm(const std::string& path, const ImageRgb8& image, std::string& erro
 }
 
 bool save_png(const std::string& path, const ImageRgb8& image, std::string& error) {
-    if (!image.valid()) {
-        error = "Cannot write invalid RGB8 image to PNG";
+    std::vector<uint8_t> png;
+    if (!encode_png_memory(image, png, error)) {
         return false;
     }
-
-    auto push_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
-        buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
-        buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
-        buf.push_back(static_cast<uint8_t>((v >>  8) & 0xFFu));
-        buf.push_back(static_cast<uint8_t>( v        & 0xFFu));
-    };
-
-    auto crc32_ieee = [](const uint8_t* data, size_t len, uint32_t crc = 0xFFFFFFFFu) -> uint32_t {
-        for (size_t i = 0; i < len; ++i) {
-            crc ^= data[i];
-            for (int b = 0; b < 8; ++b) {
-                crc = (crc >> 1) ^ (0xEDB88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
-            }
-        }
-        return crc;
-    };
-
-    auto write_chunk = [&](std::vector<uint8_t>& dst, const char type[4], const uint8_t* payload, size_t len) {
-        push_be32(dst, static_cast<uint32_t>(len));
-        dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(type), reinterpret_cast<const uint8_t*>(type) + 4);
-        if (len > 0) dst.insert(dst.end(), payload, payload + len);
-        uint32_t crc = crc32_ieee(reinterpret_cast<const uint8_t*>(type), 4);
-        if (len > 0) crc = crc32_ieee(payload, len, crc);
-        push_be32(dst, crc ^ 0xFFFFFFFFu);
-    };
-
-    // Build raw filtered scanlines (filter type 0 per row)
-    const size_t row_rgb = static_cast<size_t>(image.width) * 3u;
-    const size_t raw_size = static_cast<size_t>(image.height) * (1u + row_rgb);
-    std::vector<uint8_t> raw;
-    raw.reserve(raw_size);
-    for (int y = 0; y < image.height; ++y) {
-        raw.push_back(0x00u);
-        const uint8_t* row = image.pixels.data() + static_cast<size_t>(y) * row_rgb;
-        raw.insert(raw.end(), row, row + row_rgb);
-    }
-
-    // Wrap raw scanlines in RFC 1950/1951 stored-block zlib stream
-    std::vector<uint8_t> zlib;
-    zlib.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 6u);
-    zlib.push_back(0x78u); // CMF: DEFLATE, 32K window
-    zlib.push_back(0x01u); // FLG: no preset dict, FCHECK valid ((0x78*256+0x01)%31 == 0)
-
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
-        const bool is_final = (pos + chunk == raw.size());
-        zlib.push_back(is_final ? 0x01u : 0x00u);
-        const uint16_t len16 = static_cast<uint16_t>(chunk);
-        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
-        zlib.push_back(static_cast<uint8_t>(len16 & 0xFFu));
-        zlib.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
-        zlib.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
-        zlib.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
-        zlib.insert(zlib.end(), raw.data() + pos, raw.data() + pos + chunk);
-        pos += chunk;
-    }
-
-    // Adler-32 checksum
-    uint32_t s1 = 1u, s2 = 0u;
-    for (uint8_t b : raw) {
-        s1 = (s1 + b) % 65521u;
-        s2 = (s2 + s1) % 65521u;
-    }
-    push_be32(zlib, (s2 << 16) | s1);
-
-    // Assemble PNG file
-    static constexpr uint8_t kPngSig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
-    std::vector<uint8_t> png;
-    png.reserve(zlib.size() + 128u);
-    png.insert(png.end(), kPngSig, kPngSig + 8);
-
-    std::vector<uint8_t> ihdr;
-    ihdr.reserve(13);
-    push_be32(ihdr, static_cast<uint32_t>(image.width));
-    push_be32(ihdr, static_cast<uint32_t>(image.height));
-    ihdr.push_back(8u); // bit depth
-    ihdr.push_back(2u); // RGB color type
-    ihdr.push_back(0u); // compression
-    ihdr.push_back(0u); // filter
-    ihdr.push_back(0u); // interlace
-    write_chunk(png, "IHDR", ihdr.data(), ihdr.size());
-    write_chunk(png, "IDAT", zlib.data(), zlib.size());
-    write_chunk(png, "IEND", nullptr, 0);
-
     std::ofstream out(path, std::ios::binary);
     if (!out) {
         error = "Failed to open PNG output path: " + path;

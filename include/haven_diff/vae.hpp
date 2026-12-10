@@ -105,4 +105,45 @@ private:
     ScratchArena arena_;
 };
 
+/// Clean-room AutoencoderKL VAE encoder (SDXL / SD1.5) for img2img & inpainting pipelines.
+class AutoencoderKlEncoder final : public IVaeEncoder {
+public:
+    AutoencoderKlEncoder(const WeightArchive& archive,
+                         IDiffBackend& backend,
+                         std::string prefix = "",
+                         float scale_factor = 0.13025f);
+
+    static std::unique_ptr<AutoencoderKlEncoder> create_auto(const WeightArchive& archive,
+                                                             IDiffBackend& backend,
+                                                             std::string& error,
+                                                             float scale_factor = 0.13025f);
+
+    bool encode(const ImageRgb8& image,
+                TensorBuffer& out_latent,
+                std::string& error) override;
+
+private:
+    bool run_resnet_block(const std::string& block_prefix,
+                          const float* input,
+                          float* output,
+                          int& in_out_channels,
+                          int h,
+                          int w,
+                          std::string& error);
+
+    bool run_mid_attention(const std::string& attn_prefix,
+                           const float* input,
+                           float* output,
+                           int channels,
+                           int h,
+                           int w,
+                           std::string& error);
+
+    const WeightArchive* archive_;
+    IDiffBackend* backend_;
+    std::string prefix_;
+    float scale_factor_ = 0.13025f;
+    ScratchArena arena_;
+};
+
 } // namespace haven_diff

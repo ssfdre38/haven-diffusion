@@ -16,3 +16,6 @@ out/
 *.pth
 *.png
 *.jpg
+*.ppm
+*.hmb
+haven_gallery/

@@ -1,0 +1,1376 @@
+#include "haven_diff/backend.hpp"
+#include "haven_diff/clip.hpp"
+#include "haven_diff/compute.hpp"
+#include "haven_diff/haven_features.hpp"
+#include "haven_diff/haven_memory.hpp"
+#include "haven_diff/image_io.hpp"
+#include "haven_diff/lora.hpp"
+#include "haven_diff/pipeline.hpp"
+#include "haven_diff/scheduler.hpp"
+#include "haven_diff/tokenizer.hpp"
+#include "haven_diff/unet.hpp"
+#include "haven_diff/vae.hpp"
+#include "haven_diff/weights.hpp"
+#include "webui_html.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using SocketHandle = SOCKET;
+static constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+static void close_socket(SocketHandle s) noexcept { if (s != INVALID_SOCKET) closesocket(s); }
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using SocketHandle = int;
+static constexpr SocketHandle kInvalidSocket = -1;
+static void close_socket(SocketHandle s) noexcept { if (s >= 0) close(s); }
+#endif
+
+namespace {
+
+std::atomic<bool> g_running{true};
+std::atomic<SocketHandle> g_listen_sock{kInvalidSocket};
+
+void handle_signal(int) {
+    g_running.store(false);
+    const SocketHandle s = g_listen_sock.exchange(kInvalidSocket);
+    if (s != kInvalidSocket) close_socket(s);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suf) {
+    if (suf.size() > s.size()) return false;
+    return to_lower(s.substr(s.size() - suf.size())) == to_lower(suf);
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+std::string url_decode(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            const int hi = hex(in[i + 1]);
+            const int lo = hex(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        } else if (in[i] == '+') {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+// ============================================================================
+// Minimal Clean-Room JSON Parser (Zero External Dependencies)
+// ============================================================================
+
+struct JsonValue {
+    enum class Kind { Null, Bool, Number, String, Array, Object };
+    Kind kind = Kind::Null;
+    bool bval = false;
+    double nval = 0.0;
+    std::string sval;
+    std::vector<JsonValue> arr;
+    std::map<std::string, JsonValue> obj;
+
+    bool is_object() const noexcept { return kind == Kind::Object; }
+    bool is_array() const noexcept { return kind == Kind::Array; }
+    bool is_string() const noexcept { return kind == Kind::String; }
+    bool is_number() const noexcept { return kind == Kind::Number; }
+    bool is_bool() const noexcept { return kind == Kind::Bool; }
+
+    const JsonValue* get(const std::string& key) const {
+        if (kind != Kind::Object) return nullptr;
+        auto it = obj.find(key);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+
+    std::string str(const std::string& key, const std::string& def = "") const {
+        const auto* v = get(key);
+        return (v && v->is_string()) ? v->sval : def;
+    }
+
+    double num(const std::string& key, double def = 0.0) const {
+        const auto* v = get(key);
+        return (v && v->is_number()) ? v->nval : def;
+    }
+
+    int integer(const std::string& key, int def = 0) const {
+        const auto* v = get(key);
+        return (v && v->is_number()) ? static_cast<int>(std::llround(v->nval)) : def;
+    }
+
+    bool flag(const std::string& key, bool def = false) const {
+        const auto* v = get(key);
+        return (v && v->is_bool()) ? v->bval : def;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(const std::string& src) : s_(src) {}
+
+    bool parse(JsonValue& out, std::string& err) {
+        skip_ws();
+        if (!parse_val(out, err, 0)) return false;
+        skip_ws();
+        return true;
+    }
+
+private:
+    void skip_ws() noexcept {
+        while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\t' || s_[p_] == '\r' || s_[p_] == '\n')) ++p_;
+    }
+
+    bool parse_str(std::string& out, std::string& err) {
+        if (p_ >= s_.size() || s_[p_] != '"') { err = "Expected JSON string"; return false; }
+        ++p_;
+        out.clear();
+        while (p_ < s_.size()) {
+            char c = s_[p_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p_ >= s_.size()) { err = "Truncated JSON escape"; return false; }
+                char e = s_[p_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p_ + 4 > s_.size()) { err = "Truncated \\u escape"; return false; }
+                        unsigned cp = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            char h = s_[p_++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+                            else { err = "Invalid hex in \\u escape"; return false; }
+                        }
+                        if (cp < 0x80u) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        }
+                        break;
+                    }
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        err = "Unterminated JSON string";
+        return false;
+    }
+
+    bool parse_val(JsonValue& out, std::string& err, int depth) {
+        if (depth > 32) { err = "JSON nesting too deep"; return false; }
+        skip_ws();
+        if (p_ >= s_.size()) { err = "Unexpected end of JSON"; return false; }
+        char c = s_[p_];
+        if (c == '"') {
+            out.kind = JsonValue::Kind::String;
+            return parse_str(out.sval, err);
+        }
+        if (c == '{') {
+            ++p_;
+            out.kind = JsonValue::Kind::Object;
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == '}') { ++p_; return true; }
+            while (true) {
+                skip_ws();
+                std::string k;
+                if (!parse_str(k, err)) return false;
+                skip_ws();
+                if (p_ >= s_.size() || s_[p_] != ':') { err = "Expected ':' in JSON object"; return false; }
+                ++p_;
+                JsonValue v;
+                if (!parse_val(v, err, depth + 1)) return false;
+                out.obj.emplace(std::move(k), std::move(v));
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == '}') { ++p_; return true; }
+                err = "Expected ',' or '}' in JSON object";
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++p_;
+            out.kind = JsonValue::Kind::Array;
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == ']') { ++p_; return true; }
+            while (true) {
+                JsonValue v;
+                if (!parse_val(v, err, depth + 1)) return false;
+                out.arr.push_back(std::move(v));
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == ']') { ++p_; return true; }
+                err = "Expected ',' or ']' in JSON array";
+                return false;
+            }
+        }
+        if (s_.compare(p_, 4, "true") == 0) { p_ += 4; out.kind = JsonValue::Kind::Bool; out.bval = true; return true; }
+        if (s_.compare(p_, 5, "false") == 0) { p_ += 5; out.kind = JsonValue::Kind::Bool; out.bval = false; return true; }
+        if (s_.compare(p_, 4, "null") == 0) { p_ += 4; out.kind = JsonValue::Kind::Null; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            const char* start = s_.c_str() + p_;
+            char* end = nullptr;
+            out.nval = std::strtod(start, &end);
+            if (end == start) { err = "Invalid JSON number"; return false; }
+            p_ = static_cast<size_t>(end - s_.c_str());
+            out.kind = JsonValue::Kind::Number;
+            return true;
+        }
+        err = "Unexpected character in JSON";
+        return false;
+    }
+
+    const std::string& s_;
+    size_t p_ = 0;
+};
+
+std::string auto_find_clip_merges() {
+    namespace fs = std::filesystem;
+    const std::vector<std::string> local_candidates = {
+        "bpe_simple_vocab_16e6.txt", "merges.txt", "assets/bpe_simple_vocab_16e6.txt", "tokenizer/merges.txt"
+    };
+    for (const auto& c : local_candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) return c;
+    }
+    const char* home = std::getenv("USERPROFILE");
+    if (!home) home = std::getenv("HOME");
+    if (home) {
+        const fs::path hf_hub = fs::path(home) / ".cache" / "huggingface" / "hub";
+        std::error_code ec;
+        if (fs::exists(hf_hub, ec) && fs::is_directory(hf_hub, ec)) {
+            for (const auto& repo : fs::directory_iterator(hf_hub, ec)) {
+                if (!repo.is_directory(ec)) continue;
+                const std::string name = to_lower(repo.path().filename().string());
+                if (name.find("stable-diffusion") == std::string::npos && name.find("clip-vit") == std::string::npos) continue;
+                const fs::path snaps = repo.path() / "snapshots";
+                if (!fs::exists(snaps, ec)) continue;
+                for (const auto& snap : fs::directory_iterator(snaps, ec)) {
+                    const fs::path p1 = snap.path() / "tokenizer" / "merges.txt";
+                    const fs::path p2 = snap.path() / "merges.txt";
+                    if (fs::exists(p1, ec)) return p1.string();
+                    if (fs::exists(p2, ec)) return p2.string();
+                }
+            }
+        }
+    }
+    return {};
+}
+
+haven_diff::SamplerKind parse_sampler_or_auto(const std::string& s, const std::string& model_name) {
+    const std::string lo = to_lower(s);
+    if (lo == "lcm") return haven_diff::SamplerKind::Lcm;
+    if (lo == "euler_a" || lo == "euler-a" || lo == "euler_ancestral") return haven_diff::SamplerKind::EulerAncestral;
+    if (lo == "dpmpp2m" || lo == "dpm++2m" || lo == "dpmpp_2m" || lo == "karras") return haven_diff::SamplerKind::Dpmpp2mKarras;
+    if (lo == "euler_trailing" || lo == "trailing" || lo == "sgm_uniform" || lo == "lightning") return haven_diff::SamplerKind::EulerTrailing;
+    if (lo == "euler") return haven_diff::SamplerKind::Euler;
+    if (lo == "flow" || lo == "rectified_flow") return haven_diff::SamplerKind::RectifiedFlow;
+
+    const std::string lm = to_lower(model_name);
+    if (lm.find("lcm") != std::string::npos) return haven_diff::SamplerKind::Lcm;
+    if (lm.find("lightning") != std::string::npos || lm.find("turbo") != std::string::npos) {
+        return haven_diff::SamplerKind::EulerTrailing;
+    }
+    return haven_diff::SamplerKind::Dpmpp2mKarras;
+}
+
+const char* sampler_label(haven_diff::SamplerKind k) noexcept {
+    switch (k) {
+        case haven_diff::SamplerKind::Euler: return "euler";
+        case haven_diff::SamplerKind::EulerAncestral: return "euler_a";
+        case haven_diff::SamplerKind::Dpmpp2mKarras: return "dpmpp2m";
+        case haven_diff::SamplerKind::EulerTrailing: return "euler_trailing";
+        case haven_diff::SamplerKind::Lcm: return "lcm";
+        case haven_diff::SamplerKind::RectifiedFlow: return "rectified_flow";
+    }
+    return "euler";
+}
+
+bool is_safe_filename(const std::string& name) noexcept {
+    if (name.empty() || name.size() > 200) return false;
+    if (name.find("..") != std::string::npos) return false;
+    for (char c : name) {
+        if (c == '/' || c == '\\' || c == ':' || c == '\0') return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Sovereign Server Engine (Warm Checkpoint + HMB + SSE Telemetry)
+// ============================================================================
+
+struct ServerConfig {
+    std::string host = "127.0.0.1";
+    int port = 1234;
+    std::string model_path;
+    std::string vae_path;
+    std::string bpe_path;
+    std::string models_dir;
+    std::string loras_dir;
+    std::string hmb_path;
+    std::string esrgan_path;
+    std::string gallery_dir = "haven_gallery";
+    int vae_tile = 64;
+};
+
+struct ProgressEvent {
+    uint64_t seq = 0;
+    std::string status = "idle";
+    int step = 0;
+    int total_steps = 0;
+    double sigma = 0.0;
+    double timestep = 0.0;
+    std::string message = "Ready";
+};
+
+class HavenServerEngine {
+public:
+    explicit HavenServerEngine(ServerConfig cfg)
+        : cfg_(std::move(cfg)),
+          start_time_(std::chrono::steady_clock::now()),
+          backend_(haven_diff::create_cpu_backend()),
+          tokenizer_(std::make_shared<haven_diff::ClipBpeTokenizer>()) {}
+
+    bool initialize(std::string& error) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!cfg_.gallery_dir.empty()) {
+            fs::create_directories(cfg_.gallery_dir, ec);
+        }
+
+        if (cfg_.bpe_path.empty()) cfg_.bpe_path = auto_find_clip_merges();
+        if (!cfg_.bpe_path.empty()) {
+            if (!tokenizer_->load_from_merges_file(cfg_.bpe_path, error)) {
+                return false;
+            }
+        }
+
+        if (!cfg_.hmb_path.empty()) {
+            std::string hmb_err;
+            if (hmb_.load_from_file(cfg_.hmb_path, hmb_err)) {
+                std::cout << "  HMB Vault  : " << cfg_.hmb_path << " (" << hmb_.count() << " memories)\n";
+            } else {
+                std::cerr << "  HMB Warn   : " << hmb_err << "\n";
+            }
+        }
+
+        if (!cfg_.esrgan_path.empty()) {
+            std::string esr_err;
+            esrgan_archive_ = haven_diff::WeightArchive::open(cfg_.esrgan_path, esr_err);
+            if (esrgan_archive_) {
+                esrgan_ = haven_diff::EsrganUpscaler::create_auto(*esrgan_archive_, *backend_, esr_err);
+                if (esrgan_) {
+                    std::cout << "  ESRGAN     : " << cfg_.esrgan_path << " (" << esrgan_->scale() << "x RRDBNet)\n";
+                }
+            }
+            if (!esrgan_) std::cerr << "  ESRGAN Warn: " << esr_err << "\n";
+        }
+
+        if (!cfg_.vae_path.empty()) {
+            ext_vae_archive_ = haven_diff::WeightArchive::open(cfg_.vae_path, error);
+            if (!ext_vae_archive_) return false;
+        }
+
+        if (!cfg_.model_path.empty()) {
+            if (!load_checkpoint_locked(cfg_.model_path, error)) return false;
+        }
+        return true;
+    }
+
+    std::map<std::string, std::string> scan_models() const {
+        namespace fs = std::filesystem;
+        std::map<std::string, std::string> out;
+        if (!active_model_path_.empty()) {
+            out[fs::path(active_model_path_).filename().string()] = active_model_path_;
+        }
+        if (cfg_.models_dir.empty()) return out;
+        std::error_code ec;
+        if (!fs::exists(cfg_.models_dir, ec)) return out;
+        for (const auto& entry : fs::directory_iterator(cfg_.models_dir, ec)) {
+            if (entry.is_regular_file(ec)) {
+                const std::string n = entry.path().filename().string();
+                if (ends_with_ci(n, ".safetensors") || ends_with_ci(n, ".gguf")) {
+                    out[n] = entry.path().string();
+                }
+            } else if (entry.is_directory(ec)) {
+                const std::string dn = to_lower(entry.path().filename().string());
+                if (dn == "checkpoints" || dn == "models" || dn == "diffusion") {
+                    for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                        if (!sub.is_regular_file(ec)) continue;
+                        const std::string sn = sub.path().filename().string();
+                        if (ends_with_ci(sn, ".safetensors") || ends_with_ci(sn, ".gguf")) {
+                            out[sn] = sub.path().string();
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    std::map<std::string, std::string> scan_loras() const {
+        namespace fs = std::filesystem;
+        std::map<std::string, std::string> out;
+        if (cfg_.loras_dir.empty()) return out;
+        std::error_code ec;
+        if (!fs::exists(cfg_.loras_dir, ec)) return out;
+        for (const auto& entry : fs::directory_iterator(cfg_.loras_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string n = entry.path().filename().string();
+            if (ends_with_ci(n, ".safetensors") || ends_with_ci(n, ".gguf")) {
+                out[n] = entry.path().string();
+            }
+        }
+        return out;
+    }
+
+    std::vector<std::string> list_gallery() const {
+        namespace fs = std::filesystem;
+        std::vector<std::pair<fs::file_time_type, std::string>> items;
+        std::error_code ec;
+        if (fs::exists(cfg_.gallery_dir, ec)) {
+            for (const auto& e : fs::directory_iterator(cfg_.gallery_dir, ec)) {
+                if (!e.is_regular_file(ec)) continue;
+                const std::string n = e.path().filename().string();
+                if (ends_with_ci(n, ".png")) {
+                    items.emplace_back(e.last_write_time(ec), n);
+                }
+            }
+        }
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<std::string> names;
+        names.reserve(items.size());
+        for (auto& kv : items) names.push_back(std::move(kv.second));
+        return names;
+    }
+
+    bool read_gallery_file(const std::string& filename, std::vector<uint8_t>& out_bytes) const {
+        if (!is_safe_filename(filename)) return false;
+        const std::filesystem::path p = std::filesystem::path(cfg_.gallery_dir) / filename;
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
+        if (!in) return false;
+        const std::streamsize sz = in.tellg();
+        if (sz <= 0 || sz > 64 * 1024 * 1024) return false;
+        in.seekg(0, std::ios::beg);
+        out_bytes.resize(static_cast<size_t>(sz));
+        return static_cast<bool>(in.read(reinterpret_cast<char*>(out_bytes.data()), sz));
+    }
+
+    std::string save_to_gallery(const std::vector<uint8_t>& png_bytes, const std::string& tag) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const uint64_t seq = ++file_seq_;
+        const std::string name = "haven_" + tag + "_" + std::to_string(now_ms) + "_" + std::to_string(seq) + ".png";
+        const std::filesystem::path p = std::filesystem::path(cfg_.gallery_dir) / name;
+        std::ofstream out(p, std::ios::binary);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+            return name;
+        }
+        return {};
+    }
+
+    void publish_progress(const std::string& status, int step, int total, double sigma, double ts, const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            prog_.seq++;
+            prog_.status = status;
+            prog_.step = step;
+            prog_.total_steps = total;
+            prog_.sigma = sigma;
+            prog_.timestep = ts;
+            prog_.message = msg;
+        }
+        sse_cv_.notify_all();
+    }
+
+    ProgressEvent wait_next_event(uint64_t last_seq, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(state_mtx_);
+        sse_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+            return prog_.seq != last_seq || !g_running.load();
+        });
+        return prog_;
+    }
+
+    std::string build_health_json() const {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        std::ostringstream os;
+        os << "{\"status\":\"ok\",\"engine\":\"haven-diffusion\",\"version\":\"0.6.0\","
+           << "\"model_loaded\":" << (model_loaded_ ? "true" : "false") << ","
+           << "\"busy\":" << (busy_ ? "true" : "false") << "}";
+        return os.str();
+    }
+
+    std::string build_telemetry_json() const {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        const double uptime = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(2)
+           << "{\"engine\":\"haven-diffusion\",\"version\":\"0.6.0\","
+           << "\"backend\":\"" << json_escape(backend_->name()) << "\","
+           << "\"avx2\":" << (haven_diff::compute::has_avx2_runtime() ? "true" : "false") << ","
+           << "\"model_loaded\":" << (model_loaded_ ? "true" : "false") << ","
+           << "\"model_name\":\"" << json_escape(active_model_name_) << "\","
+           << "\"model_family\":\"" << haven_diff::model_family_name(active_family_) << "\","
+           << "\"hmb_memories\":" << hmb_.count() << ","
+           << "\"esrgan_loaded\":" << (esrgan_ ? "true" : "false") << ","
+           << "\"busy\":" << (busy_ ? "true" : "false") << ","
+           << "\"total_generations\":" << total_generations_ << ","
+           << "\"uptime_sec\":" << uptime << ","
+           << "\"step\":" << prog_.step << ","
+           << "\"total_steps\":" << prog_.total_steps << ","
+           << "\"status\":\"" << json_escape(prog_.status) << "\"}";
+        return os.str();
+    }
+
+    std::string handle_nb_plan(const JsonValue& body) {
+        const std::string prompt = body.str("prompt");
+        const int req_w = std::max(64, body.integer("width", 512));
+        const int req_h = std::max(64, body.integer("height", 512));
+
+        haven_diff::ModelFamily fam;
+        std::string mname;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            fam = active_family_;
+            mname = active_model_name_;
+        }
+        if (fam == haven_diff::ModelFamily::Unknown) fam = haven_diff::ModelFamily::Sd15;
+
+        const auto cap = haven_diff::plan_native_resolution(fam, req_w, req_h);
+        const std::string lp = to_lower(prompt);
+        const bool duo = (lp.find("two ") != std::string::npos ||
+                          lp.find("couple") != std::string::npos ||
+                          lp.find("side by side") != std::string::npos ||
+                          lp.find(" and ") != std::string::npos ||
+                          lp.find("duo") != std::string::npos);
+
+        const auto rec_sampler = parse_sampler_or_auto("auto", mname);
+        int rec_steps = 20;
+        double rec_cfg = 6.5;
+        if (rec_sampler == haven_diff::SamplerKind::Lcm) { rec_steps = 6; rec_cfg = 1.5; }
+        else if (rec_sampler == haven_diff::SamplerKind::EulerTrailing) { rec_steps = 4; rec_cfg = 1.5; }
+
+        std::vector<haven_diff::HmbSearchHit> hits;
+        {
+            std::lock_guard<std::mutex> hlk(hmb_mtx_);
+            hits = hmb_.search_top_k(prompt, 4, 0.12f);
+        }
+
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(3)
+           << "{\"ok\":true,\"family\":\"" << haven_diff::model_family_name(fam) << "\","
+           << "\"model_name\":\"" << json_escape(mname) << "\","
+           << "\"requested_width\":" << req_w << ",\"requested_height\":" << req_h << ","
+           << "\"recommended_width\":" << cap.width << ",\"recommended_height\":" << cap.height << ","
+           << "\"was_capped\":" << (cap.was_capped ? "true" : "false") << ","
+           << "\"recommended_sampler\":\"" << sampler_label(rec_sampler) << "\","
+           << "\"recommended_steps\":" << rec_steps << ","
+           << "\"recommended_cfg\":" << rec_cfg << ","
+           << "\"duo_detected\":" << (duo ? "true" : "false") << ","
+           << "\"hmb_hits\":[";
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (i) os << ",";
+            os << "{\"concept\":\"" << json_escape(hits[i].anchor->concept_name) << "\","
+               << "\"category\":\"" << json_escape(hits[i].anchor->category) << "\","
+               << "\"score\":" << hits[i].score << ","
+               << "\"content\":\"" << json_escape(hits[i].anchor->text_content) << "\"}";
+        }
+        os << "]}";
+        return os.str();
+    }
+
+    std::string handle_prewarm(const JsonValue& body, int& http_status) {
+        std::lock_guard<std::mutex> lk(infer_mtx_);
+        const std::string req_model = body.str("model");
+        std::string err;
+        if (!req_model.empty()) {
+            const auto models = scan_models();
+            auto it = models.find(req_model);
+            if (it == models.end()) {
+                http_status = 404;
+                return "{\"ok\":false,\"error\":\"Requested model not found in configured models directory\"}";
+            }
+            if (!load_checkpoint_locked(it->second, err)) {
+                http_status = 500;
+                return "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+            }
+        }
+        if (!active_archive_) {
+            http_status = 400;
+            return "{\"ok\":false,\"error\":\"No checkpoint loaded; launch server with --model\"}";
+        }
+        http_status = 200;
+        std::ostringstream os;
+        os << "{\"ok\":true,\"model_name\":\"" << json_escape(active_model_name_) << "\","
+           << "\"family\":\"" << haven_diff::model_family_name(active_family_) << "\","
+           << "\"tensors\":" << active_archive_->tensor_count() << ","
+           << "\"hmb_memories\":" << hmb_.count() << "}";
+        return os.str();
+    }
+
+    std::string handle_generate(const JsonValue& body, bool allow_regional, bool default_autocap, int& http_status) {
+        const std::string prompt = body.str("prompt");
+        if (prompt.empty()) {
+            http_status = 400;
+            return "{\"error\":\"Missing required field: prompt\"}";
+        }
+
+        std::lock_guard<std::mutex> lk(infer_mtx_);
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            busy_ = true;
+        }
+        struct BusyReset {
+            HavenServerEngine* self;
+            ~BusyReset() {
+                std::lock_guard<std::mutex> slk(self->state_mtx_);
+                self->busy_ = false;
+            }
+        } reset_guard{this};
+
+        std::string err;
+        const std::string req_model = body.str("model");
+        if (!req_model.empty() && req_model != active_model_name_) {
+            const auto models = scan_models();
+            auto it = models.find(req_model);
+            if (it == models.end()) {
+                http_status = 404;
+                return "{\"error\":\"Model not found: " + json_escape(req_model) + "\"}";
+            }
+            publish_progress("loading", 0, 1, 0.0, 0.0, "Loading checkpoint " + req_model + "...");
+            if (!load_checkpoint_locked(it->second, err)) {
+                http_status = 500;
+                return "{\"error\":\"" + json_escape(err) + "\"}";
+            }
+        }
+
+        if (!active_archive_) {
+            http_status = 400;
+            return "{\"error\":\"No checkpoint loaded on server\"}";
+        }
+
+        // Parse width/height (supports OpenAI size="512x512" or explicit width/height)
+        int width = body.integer("width", 512);
+        int height = body.integer("height", 512);
+        const std::string sz_str = body.str("size");
+        if (!sz_str.empty()) {
+            const size_t xpos = sz_str.find('x');
+            if (xpos != std::string::npos) {
+                width = std::max(64, std::atoi(sz_str.substr(0, xpos).c_str()));
+                height = std::max(64, std::atoi(sz_str.substr(xpos + 1).c_str()));
+            }
+        }
+        width = std::clamp((width / 8) * 8, 64, 2048);
+        height = std::clamp((height / 8) * 8, 64, 2048);
+
+        const bool use_autocap = body.flag("autocap", default_autocap);
+        bool was_capped = false;
+        if (use_autocap) {
+            const auto plan = haven_diff::plan_native_resolution(active_family_, width, height);
+            width = plan.width;
+            height = plan.height;
+            was_capped = plan.was_capped;
+        }
+
+        const auto sampler = parse_sampler_or_auto(body.str("sampler", "auto"), active_model_name_);
+        const int default_steps = (sampler == haven_diff::SamplerKind::EulerTrailing) ? 4
+                                : (sampler == haven_diff::SamplerKind::Lcm ? 6 : 16);
+        const float default_cfg = (sampler == haven_diff::SamplerKind::EulerTrailing || sampler == haven_diff::SamplerKind::Lcm) ? 1.5f : 6.0f;
+
+        const int steps = std::clamp(body.integer("steps", default_steps), 1, 80);
+        const float cfg = std::clamp(static_cast<float>(body.num("cfg_scale", default_cfg)), 1.0f, 20.0f);
+        const uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(body.num("seed", 42.0))));
+        const std::string neg = body.str("negative_prompt");
+        const float strength = std::clamp(static_cast<float>(body.num("strength", 0.75)), 0.05f, 1.0f);
+
+        // Optional Live Non-Destructive LoRA overlay
+        haven_diff::LoraStack lora_stack;
+        std::unique_ptr<haven_diff::LoraOverlayBackend> lora_backend;
+        haven_diff::IDiffBackend* active_be = backend_.get();
+        const std::string lora_name = body.str("lora");
+        const float lora_str = static_cast<float>(body.num("lora_strength", 0.8));
+        if (!lora_name.empty() && std::fabs(lora_str) > 1e-4f) {
+            const auto loras = scan_loras();
+            auto lit = loras.find(lora_name);
+            if (lit == loras.end()) {
+                http_status = 404;
+                return "{\"error\":\"LoRA not found: " + json_escape(lora_name) + "\"}";
+            }
+            if (!lora_stack.add_lora(lit->second, lora_str, *active_archive_, err)) {
+                http_status = 500;
+                return "{\"error\":\"" + json_escape(err) + "\"}";
+            }
+            lora_backend = std::make_unique<haven_diff::LoraOverlayBackend>(*backend_, lora_stack);
+            active_be = lora_backend.get();
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        publish_progress("encoding", 0, steps, 0.0, 0.0, "Encoding CLIP conditioning...");
+
+        auto text_enc = haven_diff::ClipConditioningEncoder::create_from_archive(*active_archive_, *active_be, tokenizer_, err);
+        if (!text_enc) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+
+        auto denoiser = haven_diff::UnetDenoiser::create_auto(*active_archive_, *active_be, err);
+        if (!denoiser) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+
+        haven_diff::VaeDecodeOptions vopts;
+        vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+        vopts.tile_size = cfg_.vae_tile;
+        const haven_diff::WeightArchive& vae_src = ext_vae_archive_ ? *ext_vae_archive_ : *active_archive_;
+        auto vae_dec = haven_diff::AutoencoderKlDecoder::create_auto(vae_src, *backend_, err, vopts);
+        if (!vae_dec) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+
+        haven_diff::GenerationRequest req;
+        req.prompt = prompt;
+        req.negative_prompt = neg;
+        req.width = width;
+        req.height = height;
+        req.steps = steps;
+        req.cfg_scale = cfg;
+        req.strength = strength;
+        req.seed = seed;
+        req.sampler = sampler;
+        req.on_progress = [&](const haven_diff::GenerationProgress& p) {
+            std::ostringstream m;
+            m << "Step " << p.step << "/" << p.total_steps << " (t=" << static_cast<int>(p.timestep) << ")";
+            publish_progress("running", p.step, p.total_steps, p.sigma, p.timestep, m.str());
+            return g_running.load();
+        };
+
+        std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
+        const std::string init_b64 = body.str("init_image_b64");
+        if (!init_b64.empty()) {
+            std::vector<uint8_t> raw_png;
+            if (!haven_diff::base64_decode(init_b64, raw_png) ||
+                !haven_diff::decode_png_memory(raw_png.data(), raw_png.size(), req.init_image, err)) {
+                http_status = 400;
+                return "{\"error\":\"Invalid init_image_b64 PNG: " + json_escape(err) + "\"}";
+            }
+            const std::string mask_b64 = body.str("mask_b64");
+            if (!mask_b64.empty()) {
+                std::vector<uint8_t> m_png;
+                if (!haven_diff::base64_decode(mask_b64, m_png) ||
+                    !haven_diff::decode_png_memory(m_png.data(), m_png.size(), req.mask_image, err)) {
+                    http_status = 400;
+                    return "{\"error\":\"Invalid mask_b64 PNG: " + json_escape(err) + "\"}";
+                }
+            }
+            vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(vae_src, *backend_, err, vopts.scale_factor);
+            if (!vae_enc) {
+                http_status = 500;
+                return "{\"error\":\"VAE encoder unavailable for img2img: " + json_escape(err) + "\"}";
+            }
+        }
+
+        haven_diff::ImageRgb8 out_img;
+        const JsonValue* reg_arr = allow_regional ? body.get("regions") : nullptr;
+        bool ok = false;
+        if (reg_arr && reg_arr->is_array() && !reg_arr->arr.empty() && !req.init_image.valid()) {
+            haven_diff::RegionalPredictor rp(*text_enc, *denoiser, *vae_dec);
+            haven_diff::RegionalGenerationRequest rreq;
+            rreq.base = req;
+            rreq.polish_steps = std::clamp(body.integer("polish_steps", 2), 0, steps);
+            for (const auto& rv : reg_arr->arr) {
+                if (!rv.is_object()) continue;
+                haven_diff::RegionSpec rs;
+                rs.prompt = rv.str("prompt");
+                rs.x0 = static_cast<float>(rv.num("x0", 0.0));
+                rs.y0 = static_cast<float>(rv.num("y0", 0.0));
+                rs.x1 = static_cast<float>(rv.num("x1", 1.0));
+                rs.y1 = static_cast<float>(rv.num("y1", 1.0));
+                rs.blend_weight = static_cast<float>(rv.num("weight", rv.num("blend_weight", 1.0)));
+                if (!rs.prompt.empty()) rreq.regions.push_back(std::move(rs));
+            }
+            ok = rp.generate(rreq, out_img, err);
+        } else {
+            haven_diff::DiffusionSession session(std::move(text_enc), std::move(denoiser), std::move(vae_dec), std::move(vae_enc));
+            ok = session.generate(req, out_img, err);
+        }
+
+        if (!ok) {
+            publish_progress("error", 0, steps, 0.0, 0.0, "Error: " + err);
+            http_status = 500;
+            return "{\"error\":\"" + json_escape(err) + "\"}";
+        }
+
+        std::vector<uint8_t> png_bytes;
+        if (!haven_diff::encode_png_memory(out_img, png_bytes, err)) {
+            http_status = 500;
+            return "{\"error\":\"" + json_escape(err) + "\"}";
+        }
+
+        const std::string saved_name = save_to_gallery(png_bytes, "gen");
+        const std::string b64 = haven_diff::base64_encode(png_bytes.data(), png_bytes.size());
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            total_generations_++;
+        }
+        publish_progress("done", steps, steps, 0.0, 0.0, "Completed in " + std::to_string(elapsed_ms) + "ms");
+
+        const auto created = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+        http_status = 200;
+        std::ostringstream os;
+        os << "{\"created\":" << created << ","
+           << "\"model\":\"" << json_escape(active_model_name_) << "\","
+           << "\"family\":\"" << haven_diff::model_family_name(active_family_) << "\","
+           << "\"width\":" << out_img.width << ","
+           << "\"height\":" << out_img.height << ","
+           << "\"sampler\":\"" << sampler_label(sampler) << "\","
+           << "\"steps\":" << steps << ","
+           << "\"cfg_scale\":" << cfg << ","
+           << "\"seed\":" << seed << ","
+           << "\"autocapped\":" << (was_capped ? "true" : "false") << ","
+           << "\"elapsed_ms\":" << elapsed_ms << ","
+           << "\"data\":[{\"b64_json\":\"" << b64 << "\","
+           << "\"url\":\"/gallery/" << json_escape(saved_name) << "\"}]}";
+        return os.str();
+    }
+
+    std::string handle_upscale(const JsonValue& body, int& http_status) {
+        const std::string img_b64 = body.str("image_b64");
+        if (img_b64.empty()) {
+            http_status = 400;
+            return "{\"error\":\"Missing required field: image_b64\"}";
+        }
+        std::vector<uint8_t> raw_png;
+        haven_diff::ImageRgb8 src;
+        std::string err;
+        if (!haven_diff::base64_decode(img_b64, raw_png) ||
+            !haven_diff::decode_png_memory(raw_png.data(), raw_png.size(), src, err)) {
+            http_status = 400;
+            return "{\"error\":\"Invalid PNG in image_b64: " + json_escape(err) + "\"}";
+        }
+
+        const float scale = std::clamp(static_cast<float>(body.num("scale", 2.0)), 0.5f, 4.0f);
+        const bool dehalo = body.flag("dehalo", true);
+        const int target_w = std::clamp(static_cast<int>(std::lround(src.width * scale)), 16, 4096);
+        const int target_h = std::clamp(static_cast<int>(std::lround(src.height * scale)), 16, 4096);
+
+        std::lock_guard<std::mutex> lk(infer_mtx_);
+        const auto t0 = std::chrono::steady_clock::now();
+        haven_diff::ImageRgb8 dst;
+        std::string method = "Mitchell-Netravali";
+
+        if (esrgan_) {
+            if (!esrgan_->upscale(src, dst, err, 128, 12, dehalo)) {
+                http_status = 500;
+                return "{\"error\":\"" + json_escape(err) + "\"}";
+            }
+            if (dst.width != target_w || dst.height != target_h) {
+                dst = haven_diff::resize_mitchell_rgb8(dst, target_w, target_h);
+            }
+            method = "ESRGAN-RRDBNet";
+        } else {
+            dst = haven_diff::resize_mitchell_rgb8(src, target_w, target_h);
+            if (dehalo) haven_diff::apply_dehalo_rgb8(dst, 0.25f, 6.0f);
+        }
+
+        std::vector<uint8_t> png_bytes;
+        if (!haven_diff::encode_png_memory(dst, png_bytes, err)) {
+            http_status = 500;
+            return "{\"error\":\"" + json_escape(err) + "\"}";
+        }
+        const std::string saved_name = save_to_gallery(png_bytes, "up");
+        const std::string out_b64 = haven_diff::base64_encode(png_bytes.data(), png_bytes.size());
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        http_status = 200;
+        std::ostringstream os;
+        os << "{\"ok\":true,\"method\":\"" << method << (dehalo ? "+DeHalo" : "") << "\","
+           << "\"width\":" << dst.width << ",\"height\":" << dst.height << ","
+           << "\"elapsed_ms\":" << elapsed_ms << ","
+           << "\"url\":\"/gallery/" << json_escape(saved_name) << "\","
+           << "\"b64_json\":\"" << out_b64 << "\"}";
+        return os.str();
+    }
+
+private:
+    bool load_checkpoint_locked(const std::string& path, std::string& error) {
+        auto ar = haven_diff::WeightArchive::open(path, error);
+        if (!ar) return false;
+        const auto fam = haven_diff::detect_model_family(*ar);
+        const std::string fname = std::filesystem::path(path).filename().string();
+        active_archive_ = std::move(ar);
+        active_model_path_ = path;
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            active_model_name_ = fname;
+            active_family_ = fam;
+            model_loaded_ = true;
+        }
+        return true;
+    }
+
+    ServerConfig cfg_;
+    std::chrono::steady_clock::time_point start_time_;
+    std::unique_ptr<haven_diff::IDiffBackend> backend_;
+    std::shared_ptr<haven_diff::ClipBpeTokenizer> tokenizer_;
+    mutable std::mutex hmb_mtx_;
+    haven_diff::HavenMemoryVault hmb_;
+    std::unique_ptr<haven_diff::WeightArchive> ext_vae_archive_;
+    std::unique_ptr<haven_diff::WeightArchive> esrgan_archive_;
+    std::unique_ptr<haven_diff::EsrganUpscaler> esrgan_;
+
+    std::mutex infer_mtx_;
+    std::unique_ptr<haven_diff::WeightArchive> active_archive_;
+    std::string active_model_path_;
+
+    mutable std::mutex state_mtx_;
+    std::condition_variable sse_cv_;
+    std::string active_model_name_ = "none";
+    haven_diff::ModelFamily active_family_ = haven_diff::ModelFamily::Unknown;
+    bool model_loaded_ = false;
+    bool busy_ = false;
+    uint64_t total_generations_ = 0;
+    ProgressEvent prog_;
+    std::atomic<uint64_t> file_seq_{0};
+};
+
+// ============================================================================
+// Clean-Room HTTP/1.1 Socket Helpers
+// ============================================================================
+
+bool send_all(SocketHandle s, const char* data, size_t len) noexcept {
+    size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
+    while (sent < len) {
+        const size_t chunk = std::min<size_t>(len - sent, 1u << 20);
+        const int n = static_cast<int>(send(s, data + sent, static_cast<int>(chunk), kSendFlags));
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+const char* status_text(int code) noexcept {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        default:  return "Internal Server Error";
+    }
+}
+
+void send_http_response(SocketHandle s, int status, const char* content_type, const void* body, size_t len) {
+    std::ostringstream hdr;
+    hdr << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << len << "\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string h = hdr.str();
+    if (!send_all(s, h.data(), h.size())) return;
+    if (body && len > 0) send_all(s, static_cast<const char*>(body), len);
+}
+
+void send_json(SocketHandle s, int status, const std::string& json) {
+    send_http_response(s, status, "application/json; charset=utf-8", json.data(), json.size());
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::map<std::string, std::string> headers;
+    std::string body;
+};
+
+bool read_http_request(SocketHandle s, HttpRequest& req) {
+    std::string raw;
+    raw.reserve(4096);
+    char buf[4096];
+    size_t hdr_end = std::string::npos;
+
+    while (hdr_end == std::string::npos) {
+        const int n = static_cast<int>(recv(s, buf, sizeof(buf), 0));
+        if (n <= 0) return false;
+        raw.append(buf, static_cast<size_t>(n));
+        hdr_end = raw.find("\r\n\r\n");
+        if (raw.size() > 65536u && hdr_end == std::string::npos) return false;
+    }
+
+    const std::string header_block = raw.substr(0, hdr_end);
+    std::istringstream hs(header_block);
+    std::string req_line;
+    if (!std::getline(hs, req_line)) return false;
+    if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+
+    std::istringstream rl(req_line);
+    std::string raw_target, version;
+    if (!(rl >> req.method >> raw_target >> version)) return false;
+    const size_t qpos = raw_target.find('?');
+    req.path = (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
+
+    std::string line;
+    size_t content_length = 0;
+    while (std::getline(hs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t col = line.find(':');
+        if (col == std::string::npos) continue;
+        std::string k = to_lower(line.substr(0, col));
+        std::string v = line.substr(col + 1);
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+        if (k == "content-length") content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+        req.headers.emplace(std::move(k), std::move(v));
+    }
+
+    static constexpr size_t kMaxBody = 64u * 1024u * 1024u;
+    if (content_length > kMaxBody) return false;
+
+    req.body = raw.substr(hdr_end + 4);
+    while (req.body.size() < content_length) {
+        const int n = static_cast<int>(recv(s, buf, sizeof(buf), 0));
+        if (n <= 0) break;
+        req.body.append(buf, static_cast<size_t>(n));
+    }
+    if (req.body.size() > content_length && content_length > 0) {
+        req.body.resize(content_length);
+    }
+    return true;
+}
+
+void handle_sse_client(SocketHandle s, HavenServerEngine& engine) {
+    const std::string hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    if (!send_all(s, hdr.data(), hdr.size())) return;
+
+    uint64_t last_seq = 0;
+    while (g_running.load()) {
+        const ProgressEvent ev = engine.wait_next_event(last_seq, 5000);
+        if (!g_running.load()) break;
+        if (ev.seq != last_seq) {
+            last_seq = ev.seq;
+            std::ostringstream payload;
+            payload << "data: {\"seq\":" << ev.seq
+                    << ",\"status\":\"" << json_escape(ev.status) << "\""
+                    << ",\"step\":" << ev.step
+                    << ",\"total_steps\":" << ev.total_steps
+                    << ",\"sigma\":" << ev.sigma
+                    << ",\"timestep\":" << ev.timestep
+                    << ",\"message\":\"" << json_escape(ev.message) << "\"}\n\n";
+            const std::string chunk = payload.str();
+            if (!send_all(s, chunk.data(), chunk.size())) break;
+        } else {
+            static constexpr const char kPing[] = ": ping\n\n";
+            if (!send_all(s, kPing, sizeof(kPing) - 1)) break;
+        }
+    }
+}
+
+void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const std::string& studio_html) {
+    HttpRequest req;
+    if (!read_http_request(client_sock, req)) {
+        close_socket(client_sock);
+        return;
+    }
+
+    if (req.method == "OPTIONS") {
+        send_http_response(client_sock, 204, "text/plain", nullptr, 0);
+        close_socket(client_sock);
+        return;
+    }
+
+    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+        send_http_response(client_sock, 200, "text/html; charset=utf-8", studio_html.data(), studio_html.size());
+    } else if (req.method == "GET" && req.path == "/health") {
+        send_json(client_sock, 200, engine.build_health_json());
+    } else if (req.method == "GET" && req.path == "/api/telemetry") {
+        send_json(client_sock, 200, engine.build_telemetry_json());
+    } else if (req.method == "GET" && req.path == "/api/events") {
+        handle_sse_client(client_sock, engine);
+    } else if (req.method == "GET" && req.path == "/api/models") {
+        const auto models = engine.scan_models();
+        std::ostringstream os;
+        os << "{\"models\":[";
+        bool first = true;
+        for (const auto& [name, _] : models) {
+            if (!first) os << ",";
+            first = false;
+            os << "\"" << json_escape(name) << "\"";
+        }
+        os << "]}";
+        send_json(client_sock, 200, os.str());
+    } else if (req.method == "GET" && req.path == "/api/loras") {
+        const auto loras = engine.scan_loras();
+        std::ostringstream os;
+        os << "{\"loras\":[";
+        bool first = true;
+        for (const auto& [name, _] : loras) {
+            if (!first) os << ",";
+            first = false;
+            os << "\"" << json_escape(name) << "\"";
+        }
+        os << "]}";
+        send_json(client_sock, 200, os.str());
+    } else if (req.method == "GET" && req.path == "/api/gallery") {
+        const auto imgs = engine.list_gallery();
+        std::ostringstream os;
+        os << "{\"images\":[";
+        for (size_t i = 0; i < imgs.size(); ++i) {
+            if (i) os << ",";
+            os << "\"" << json_escape(imgs[i]) << "\"";
+        }
+        os << "]}";
+        send_json(client_sock, 200, os.str());
+    } else if (req.method == "GET" && req.path.rfind("/gallery/", 0) == 0) {
+        const std::string fname = url_decode(req.path.substr(9));
+        std::vector<uint8_t> bytes;
+        if (engine.read_gallery_file(fname, bytes)) {
+            send_http_response(client_sock, 200, "image/png", bytes.data(), bytes.size());
+        } else {
+            send_json(client_sock, 404, "{\"error\":\"Gallery file not found\"}");
+        }
+    } else if (req.method == "POST") {
+        JsonValue body;
+        std::string jerr;
+        if (req.body.empty()) {
+            body.kind = JsonValue::Kind::Object;
+        } else {
+            JsonParser jp(req.body);
+            if (!jp.parse(body, jerr) || !body.is_object()) {
+                send_json(client_sock, 400, "{\"error\":\"Invalid JSON request body: " + json_escape(jerr) + "\"}");
+                close_socket(client_sock);
+                return;
+            }
+        }
+
+        int code = 200;
+        if (req.path == "/v1/images/generations") {
+            const std::string resp = engine.handle_generate(body, true, false, code);
+            send_json(client_sock, code, resp);
+        } else if (req.path == "/v1/nb/generate") {
+            const std::string resp = engine.handle_generate(body, true, true, code);
+            send_json(client_sock, code, resp);
+        } else if (req.path == "/v1/nb/plan") {
+            send_json(client_sock, 200, engine.handle_nb_plan(body));
+        } else if (req.path == "/v1/haven/prewarm") {
+            const std::string resp = engine.handle_prewarm(body, code);
+            send_json(client_sock, code, resp);
+        } else if (req.path == "/api/upscale") {
+            const std::string resp = engine.handle_upscale(body, code);
+            send_json(client_sock, code, resp);
+        } else {
+            send_json(client_sock, 404, "{\"error\":\"Unknown POST endpoint\"}");
+        }
+    } else {
+        send_json(client_sock, 404, "{\"error\":\"Endpoint not found\"}");
+    }
+
+    close_socket(client_sock);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ServerConfig cfg;
+    for (int i = 1; i < argc; ++i) {
+        const std::string opt = argv[i];
+        if (opt == "--help" || opt == "-h") {
+            std::cout << "haven-diff-server v0.6.0 — Clean-Room Sovereign Diffusion HTTP/SSE Server\n"
+                      << "Usage: haven-diff-server [options]\n"
+                      << "  --host <127.0.0.1>          Bind address\n"
+                      << "  --port <1234>               Listening TCP port\n"
+                      << "  --model <ckpt>              Default checkpoint (.safetensors / .gguf)\n"
+                      << "  --vae <vae>                 Optional external AutoencoderKL VAE\n"
+                      << "  --bpe <merges.txt>          CLIP BPE merges file (auto-detected if omitted)\n"
+                      << "  --models-dir <dir>          Directory to scan for selectable checkpoints\n"
+                      << "  --loras-dir <dir>           Directory to scan for live LoRA overlays\n"
+                      << "  --hmb <vault.hmb>           Optional HAVENMEM v2 vault for /v1/nb/plan\n"
+                      << "  --esrgan <model>            Optional RRDBNet ESRGAN Safetensors/GGUF upscaler\n"
+                      << "  --gallery-dir <dir>         Output PNG gallery folder (default: haven_gallery)\n"
+                      << "  --tile <64>                 Latent VAE tile size (default: 64)\n";
+            return 0;
+        }
+        if (i + 1 >= argc) break;
+        if (opt == "--host") cfg.host = argv[++i];
+        else if (opt == "--port") cfg.port = std::atoi(argv[++i]);
+        else if (opt == "--model") cfg.model_path = argv[++i];
+        else if (opt == "--vae") cfg.vae_path = argv[++i];
+        else if (opt == "--bpe") cfg.bpe_path = argv[++i];
+        else if (opt == "--models-dir") cfg.models_dir = argv[++i];
+        else if (opt == "--loras-dir") cfg.loras_dir = argv[++i];
+        else if (opt == "--hmb") cfg.hmb_path = argv[++i];
+        else if (opt == "--esrgan") cfg.esrgan_path = argv[++i];
+        else if (opt == "--gallery-dir") cfg.gallery_dir = argv[++i];
+        else if (opt == "--tile") cfg.vae_tile = std::atoi(argv[++i]);
+    }
+
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "WSAStartup failed\n";
+        return 1;
+    }
+#endif
+
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    std::cout << "haven-diff-server v0.6.0 (Clean-Room ISO C++20)\n";
+    HavenServerEngine engine(cfg);
+    std::string err;
+    if (!engine.initialize(err)) {
+        std::cerr << "Initialization failed: " << err << "\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    const std::string studio_html = haven_diff::webui::get_studio_html();
+
+    SocketHandle srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == kInvalidSocket) {
+        std::cerr << "Failed to create listening socket\n";
+        return 1;
+    }
+
+    int optval = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&optval), sizeof(optval));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+    if (inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+
+    if (bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(srv, 16) != 0) {
+        std::cerr << "Failed binding/listening on " << cfg.host << ":" << cfg.port << "\n";
+        close_socket(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    g_listen_sock.store(srv);
+    std::cout << "  Listening  : http://" << cfg.host << ":" << cfg.port << "/\n"
+              << "  Gallery    : " << cfg.gallery_dir << "\n"
+              << "  Endpoints  : GET / | /health | /api/telemetry | /api/events | /api/models | /api/loras | /api/gallery\n"
+              << "               POST /v1/images/generations | /v1/nb/plan | /v1/nb/generate | /v1/haven/prewarm | /api/upscale\n"
+              << std::flush;
+
+    while (g_running.load()) {
+        sockaddr_in cli{};
+        socklen_t cli_len = sizeof(cli);
+        SocketHandle client = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cli_len);
+        if (client == kInvalidSocket) {
+            if (!g_running.load()) break;
+            continue;
+        }
+        std::thread([client, &engine, &studio_html]() {
+            handle_client(client, engine, studio_html);
+        }).detach();
+    }
+
+    const SocketHandle rem = g_listen_sock.exchange(kInvalidSocket);
+    if (rem != kInvalidSocket) close_socket(rem);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    std::cout << "haven-diff-server shut down cleanly.\n";
+    return 0;
+}

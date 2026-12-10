@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(haven_diffusion VERSION 0.5.0 LANGUAGES CXX)
+project(haven_diffusion VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,6 +43,7 @@ add_library(haven_diff_core STATIC
     src/vae.cpp
     src/unet.cpp
     src/scheduler.cpp
+    src/image_io.cpp
     src/pipeline.cpp
     src/haven_features.cpp
 )
@@ -58,6 +59,15 @@ endif()
 
 add_executable(haven-diff-cli src/cli_main.cpp)
 target_link_libraries(haven-diff-cli PRIVATE haven_diff_core)
+
+add_executable(haven-diff-server src/server_main.cpp)
+target_link_libraries(haven-diff-server PRIVATE haven_diff_core)
+if(WIN32)
+    target_link_libraries(haven-diff-server PRIVATE ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(haven-diff-server PRIVATE Threads::Threads)
+endif()
 
 if(HAVEN_DIFF_BUILD_TESTS)
     enable_testing()

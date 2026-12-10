@@ -4,6 +4,7 @@
 #include "haven_diff/compute.hpp"
 #include "haven_diff/haven_features.hpp"
 #include "haven_diff/haven_memory.hpp"
+#include "haven_diff/image_io.hpp"
 #include "haven_diff/lora.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
@@ -1491,6 +1492,332 @@ void test_autocap_and_regional_predictor() {
     check(px_right >= 200 && px_right <= 208, "RegionalPredictor right sub-tile bleed detected");
 }
 
+// ============================================================================
+// 18. Base64, Clean-Room PNG Codec (DEFLATE + Filters), Mitchell, DeHalo & ESRGAN
+// ============================================================================
+void test_image_io_mitchell_dehalo_and_esrgan() {
+    // 18a. Base64 round-trip across padding cases
+    for (size_t len : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(17), size_t(256)}) {
+        std::vector<uint8_t> raw(len);
+        for (size_t i = 0; i < len; ++i) raw[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        const std::string b64 = haven_diff::base64_encode(raw.data(), raw.size());
+        std::vector<uint8_t> dec;
+        check(haven_diff::base64_decode(b64, dec), "Base64 decode failed");
+        check(dec == raw, "Base64 round-trip byte mismatch");
+    }
+
+    // 18b. PNG memory encode + decode exact pixel-for-pixel round-trip
+    haven_diff::ImageRgb8 src;
+    src.width = 19;
+    src.height = 13;
+    src.pixels.resize(static_cast<size_t>(src.width) * src.height * 3u);
+    for (int y = 0; y < src.height; ++y) {
+        for (int x = 0; x < src.width; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * src.width + x) * 3u;
+            src.pixels[idx + 0] = static_cast<uint8_t>((x * 13 + y * 5) & 0xFF);
+            src.pixels[idx + 1] = static_cast<uint8_t>((x * 7 + y * 19 + 40) & 0xFF);
+            src.pixels[idx + 2] = static_cast<uint8_t>((x * 23 ^ (y * 11)) & 0xFF);
+        }
+    }
+    std::vector<uint8_t> png_bytes;
+    std::string err;
+    check(haven_diff::encode_png_memory(src, png_bytes, err), err.c_str());
+
+    haven_diff::ImageRgb8 decoded;
+    check(haven_diff::decode_png_memory(png_bytes.data(), png_bytes.size(), decoded, err), err.c_str());
+    check(decoded.width == src.width && decoded.height == src.height && decoded.pixels == src.pixels,
+          "PNG encode/decode pixel round-trip mismatch");
+
+    // 18c. PNG decoder on fixed-Huffman compressed zlib stream (btype=1) + Sub/Paeth filters:
+    // Hand-craft a valid 2x2 RGB PNG where row 0 uses Filter 1 (Sub) and row 1 uses Filter 4 (Paeth)
+    // Raw scanlines (14 bytes):
+    //   Row 0 (Sub):  [1,  10, 20, 30,   5, 5, 5]  -> px(0,0)=(10,20,30), px(1,0)=(15,25,35)
+    //   Row 1 (Paeth):[4,  10, 10, 10,   0, 0, 0]  -> px(0,1)=(20,30,40), px(1,1)=(25,35,45)
+    {
+        auto pack_fixed_deflate = [](const std::vector<uint8_t>& raw) {
+            std::vector<uint8_t> out;
+            out.push_back(0x78u);
+            out.push_back(0x01u);
+            uint32_t bitbuf = 0;
+            int bitcnt = 0;
+            auto put_bits = [&](uint32_t val, int n) {
+                bitbuf |= (val << bitcnt);
+                bitcnt += n;
+                while (bitcnt >= 8) {
+                    out.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+                    bitbuf >>= 8;
+                    bitcnt -= 8;
+                }
+            };
+            auto put_huff = [&](uint32_t code, int nbits) {
+                // Reverse MSB-first Huffman code into LSB-first bitstream
+                uint32_t rev = 0;
+                for (int i = 0; i < nbits; ++i) rev = (rev << 1) | ((code >> i) & 1u);
+                put_bits(rev, nbits);
+            };
+            put_bits(1u, 1); // BFINAL=1
+            put_bits(1u, 2); // BTYPE=1 (Fixed Huffman)
+            for (uint8_t b : raw) {
+                if (b <= 143) put_huff(0x30u + b, 8);
+                else put_huff(0x190u + (b - 144u), 9);
+            }
+            put_huff(0u, 7); // End-of-block symbol 256 -> 7-bit code 0000000
+            if (bitcnt > 0) out.push_back(static_cast<uint8_t>(bitbuf & 0xFFu));
+            uint32_t s1 = 1u, s2 = 0u;
+            for (uint8_t b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+            const uint32_t adler = (s2 << 16) | s1;
+            out.push_back(static_cast<uint8_t>((adler >> 24) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((adler >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((adler >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>(adler & 0xFFu));
+            return out;
+        };
+        const std::vector<uint8_t> raw_scan = {
+            1, 10, 20, 30,  5,  5,  5,
+            4, 10, 10, 10,  5,  5,  5
+        };
+        const auto zbuf = pack_fixed_deflate(raw_scan);
+        auto push_be = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+            v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        };
+        auto add_chunk = [&](std::vector<uint8_t>& dst, const char t[4], const uint8_t* p, size_t n) {
+            push_be(dst, static_cast<uint32_t>(n));
+            dst.insert(dst.end(), reinterpret_cast<const uint8_t*>(t), reinterpret_cast<const uint8_t*>(t) + 4);
+            if (n) dst.insert(dst.end(), p, p + n);
+            push_be(dst, 0u); // Decoder checks chunk structure & zlib stream
+        };
+        std::vector<uint8_t> cpng = {0x89u,0x50u,0x4Eu,0x47u,0x0Du,0x0Au,0x1Au,0x0Au};
+        std::vector<uint8_t> ihdr = {0,0,0,2, 0,0,0,2, 8,2,0,0,0};
+        add_chunk(cpng, "IHDR", ihdr.data(), ihdr.size());
+        add_chunk(cpng, "IDAT", zbuf.data(), zbuf.size());
+        add_chunk(cpng, "IEND", nullptr, 0);
+
+        haven_diff::ImageRgb8 cdec;
+        check(haven_diff::decode_png_memory(cpng.data(), cpng.size(), cdec, err), err.c_str());
+        const std::vector<uint8_t> expected = {10,20,30, 15,25,35, 20,30,40, 25,35,45};
+        check(cdec.width == 2 && cdec.height == 2 && cdec.pixels == expected,
+              "Fixed-Huffman + Sub/Paeth PNG decode mismatch");
+    }
+
+    // 18d. Mitchell-Netravali resize & Anti-Overshoot De-Halo
+    haven_diff::ImageRgb8 solid;
+    solid.width = 16; solid.height = 16;
+    solid.pixels.assign(16 * 16 * 3, 120u);
+    const auto solid_up = haven_diff::resize_mitchell_rgb8(solid, 32, 32);
+    check(solid_up.valid() && solid_up.width == 32 && solid_up.height == 32, "Mitchell upscale size mismatch");
+    for (uint8_t p : solid_up.pixels) check(p == 120u, "Mitchell altered constant image");
+
+    haven_diff::ImageRgb8 step_img;
+    step_img.width = 16; step_img.height = 16;
+    step_img.pixels.resize(16 * 16 * 3);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const uint8_t v = (x < 8) ? 40u : 200u;
+            const size_t i = (static_cast<size_t>(y) * 16 + x) * 3u;
+            step_img.pixels[i] = step_img.pixels[i + 1] = step_img.pixels[i + 2] = v;
+        }
+    }
+    haven_diff::apply_dehalo_rgb8(step_img, 0.30f, 5.0f);
+    for (uint8_t p : step_img.pixels) {
+        check(p >= 35u && p <= 205u, "De-halo overshoot clamp violated");
+    }
+
+    // 18e. Synthetic mini RRDBNet ESRGAN 2x tiled upscaler
+    {
+        haven_diff::DeterministicRng rng(1818);
+        constexpr int NF = 8, NG = 4;
+        MiniSafetensorsBuilder sb;
+        sb.add_normal("conv_first.weight", {NF, 3, 3, 3}, rng, 0.1f);
+        sb.add_filled("conv_first.bias", {NF}, 0.0f);
+        for (int rdb = 1; rdb <= 3; ++rdb) {
+            const std::string rp = "body.0.rdb" + std::to_string(rdb);
+            for (int c = 1; c <= 4; ++c) {
+                sb.add_normal(rp + ".conv" + std::to_string(c) + ".weight", {NG, NF + (c - 1) * NG, 3, 3}, rng, 0.05f);
+                sb.add_filled(rp + ".conv" + std::to_string(c) + ".bias", {NG}, 0.0f);
+            }
+            sb.add_normal(rp + ".conv5.weight", {NF, NF + 4 * NG, 3, 3}, rng, 0.05f);
+            sb.add_filled(rp + ".conv5.bias", {NF}, 0.0f);
+        }
+        sb.add_normal("conv_body.weight", {NF, NF, 3, 3}, rng, 0.05f);
+        sb.add_filled("conv_body.bias", {NF}, 0.0f);
+        sb.add_normal("conv_up1.weight", {NF, NF, 3, 3}, rng, 0.05f);
+        sb.add_filled("conv_up1.bias", {NF}, 0.0f);
+        sb.add_normal("conv_hr.weight", {NF, NF, 3, 3}, rng, 0.05f);
+        sb.add_filled("conv_hr.bias", {NF}, 0.0f);
+        sb.add_normal("conv_last.weight", {3, NF, 3, 3}, rng, 0.1f);
+        sb.add_filled("conv_last.bias", {3}, 0.5f);
+
+        const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_esrgan.safetensors";
+        sb.write_to(tmp);
+        {
+            auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+            check(ar != nullptr, err.c_str());
+            auto be = haven_diff::create_cpu_backend();
+            auto up = haven_diff::EsrganUpscaler::create_auto(*ar, *be, err);
+            check(up != nullptr && up->scale() == 2, "ESRGAN 2x create_auto failed");
+
+            haven_diff::ImageRgb8 in20 = haven_diff::resize_mitchell_rgb8(src, 20, 20);
+            haven_diff::ImageRgb8 out40;
+            check(up->upscale(in20, out40, err, 16, 4, true), err.c_str());
+            check(out40.valid() && out40.width == 40 && out40.height == 40, "ESRGAN tiled 2x output size mismatch");
+        }
+        std::filesystem::remove(tmp);
+    }
+}
+
+// ============================================================================
+// 19. AutoencoderKL VAE Encoder + img2img Partial Denoise + Inpainting Mask Lock
+// ============================================================================
+void test_vae_encoder_img2img_and_inpaint() {
+    haven_diff::DeterministicRng rng(1919);
+    auto backend = haven_diff::create_cpu_backend();
+    std::string err;
+
+    // 19a. Synthetic mini AutoencoderKlEncoder (16x16 RGB8 -> [1, 4, 8, 8] latent)
+    {
+        constexpr int C_low = 16, C_mid = 32;
+        MiniSafetensorsBuilder sb;
+        auto add_res = [&](const std::string& p, int ci, int co) {
+            sb.add_filled(p + ".norm1.weight", {ci}, 1.0f);
+            sb.add_filled(p + ".norm1.bias", {ci}, 0.0f);
+            sb.add_normal(p + ".conv1.weight", {co, ci, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + ".conv1.bias", {co}, 0.0f);
+            sb.add_filled(p + ".norm2.weight", {co}, 1.0f);
+            sb.add_filled(p + ".norm2.bias", {co}, 0.0f);
+            sb.add_normal(p + ".conv2.weight", {co, co, 3, 3}, rng, 0.05f);
+            sb.add_filled(p + ".conv2.bias", {co}, 0.0f);
+            if (ci != co) {
+                sb.add_normal(p + ".nin_shortcut.weight", {co, ci, 1, 1}, rng, 0.1f);
+                sb.add_filled(p + ".nin_shortcut.bias", {co}, 0.0f);
+            }
+        };
+        sb.add_normal("encoder.conv_in.weight", {C_low, 3, 3, 3}, rng, 0.1f);
+        sb.add_filled("encoder.conv_in.bias", {C_low}, 0.0f);
+        add_res("encoder.down.0.block.0", C_low, C_low);
+        sb.add_normal("encoder.down.0.downsample.conv.weight", {C_low, C_low, 3, 3}, rng, 0.05f);
+        sb.add_filled("encoder.down.0.downsample.conv.bias", {C_low}, 0.0f);
+        add_res("encoder.down.1.block.0", C_low, C_mid);
+        add_res("encoder.mid.block_1", C_mid, C_mid);
+        sb.add_filled("encoder.mid.attn_1.norm.weight", {C_mid}, 1.0f);
+        sb.add_filled("encoder.mid.attn_1.norm.bias", {C_mid}, 0.0f);
+        sb.add_normal("encoder.mid.attn_1.q.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("encoder.mid.attn_1.q.bias", {C_mid}, 0.0f);
+        sb.add_normal("encoder.mid.attn_1.k.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("encoder.mid.attn_1.k.bias", {C_mid}, 0.0f);
+        sb.add_normal("encoder.mid.attn_1.v.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("encoder.mid.attn_1.v.bias", {C_mid}, 0.0f);
+        sb.add_normal("encoder.mid.attn_1.proj_out.weight", {C_mid, C_mid, 1, 1}, rng, 0.05f);
+        sb.add_filled("encoder.mid.attn_1.proj_out.bias", {C_mid}, 0.0f);
+        add_res("encoder.mid.block_2", C_mid, C_mid);
+        sb.add_filled("encoder.norm_out.weight", {C_mid}, 1.0f);
+        sb.add_filled("encoder.norm_out.bias", {C_mid}, 0.0f);
+        sb.add_normal("encoder.conv_out.weight", {8, C_mid, 3, 3}, rng, 0.1f);
+        sb.add_filled("encoder.conv_out.bias", {8}, 0.0f);
+        sb.add_normal("quant_conv.weight", {8, 8, 1, 1}, rng, 0.1f);
+        sb.add_filled("quant_conv.bias", {8}, 0.0f);
+
+        const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_vae_enc.safetensors";
+        sb.write_to(tmp);
+        {
+            auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+            check(ar != nullptr, err.c_str());
+            auto enc = haven_diff::AutoencoderKlEncoder::create_auto(*ar, *backend, err, 0.18215f);
+            check(enc != nullptr, err.c_str());
+
+            haven_diff::ImageRgb8 img;
+            img.width = 16; img.height = 16;
+            img.pixels.assign(16 * 16 * 3, 180u);
+            haven_diff::TensorBuffer lat;
+            check(enc->encode(img, lat, err), err.c_str());
+            check(lat.shape().dims == std::vector<int64_t>({1, 4, 8, 8}), "AutoencoderKlEncoder latent shape mismatch");
+            for (int64_t i = 0; i < lat.shape().numel(); ++i) {
+                check(std::isfinite(lat.f32_data()[i]), "AutoencoderKlEncoder produced non-finite value");
+            }
+        }
+        std::filesystem::remove(tmp);
+    }
+
+    // 19b. DiffusionSession img2img partial steps & inpainting mask anchor lock
+    struct ConstEncoder final : public haven_diff::ITextEncoder {
+        bool encode(const std::string&, haven_diff::Conditioning& out, std::string&) override {
+            out.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 1});
+            out.context.f32_data()[0] = 0.8f;
+            return true;
+        }
+    };
+    struct FlowTargetDenoiser final : public haven_diff::IDenoiser {
+        haven_diff::ModelFamily family() const noexcept override { return haven_diff::ModelFamily::Sd15; }
+        int latent_channels() const noexcept override { return 4; }
+        int spatial_compression() const noexcept override { return 8; }
+        haven_diff::PredictionType prediction_type() const noexcept override { return haven_diff::PredictionType::FlowVelocity; }
+        bool predict(const haven_diff::TensorBuffer& lat, double ts, const haven_diff::Conditioning& cond,
+                     haven_diff::TensorBuffer& out, std::string&) override {
+            const float t = std::max(static_cast<float>(ts / 1000.0), 1e-4f);
+            const float target = cond.context.f32_data()[0];
+            out = haven_diff::TensorBuffer(haven_diff::DType::F32, lat.shape().dims);
+            for (int64_t i = 0; i < lat.shape().numel(); ++i) {
+                out.f32_data()[i] = (lat.f32_data()[i] - target) / t;
+            }
+            return true;
+        }
+    };
+    struct ConstLatentEncoder final : public haven_diff::IVaeEncoder {
+        bool encode(const haven_diff::ImageRgb8& img, haven_diff::TensorBuffer& out_latent, std::string&) override {
+            out_latent = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, 4, img.height / 8, img.width / 8});
+            std::fill_n(out_latent.f32_data(), static_cast<size_t>(out_latent.shape().numel()), 0.2f);
+            return true;
+        }
+    };
+
+    haven_diff::DiffusionSession sess(
+        std::make_unique<ConstEncoder>(),
+        std::make_unique<FlowTargetDenoiser>(),
+        std::make_unique<IdentityVae>(),
+        std::make_unique<ConstLatentEncoder>());
+
+    haven_diff::GenerationRequest req;
+    req.prompt = "bright right half";
+    req.width = 64;   // 8x8 latent
+    req.height = 64;
+    req.steps = 8;
+    req.cfg_scale = 1.0f;
+    req.strength = 0.5f; // Should execute exactly 4 effective denoising steps
+    req.sampler = haven_diff::SamplerKind::RectifiedFlow;
+    req.init_image.width = 64;
+    req.init_image.height = 64;
+    req.init_image.pixels.assign(64 * 64 * 3, 51u);
+
+    // Mask: left half 0 (preserve orig 0.2 -> ~51), right half 255 (inpaint target 0.8 -> ~204)
+    req.mask_image.width = 8;
+    req.mask_image.height = 8;
+    req.mask_image.pixels.resize(8 * 8 * 3);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const uint8_t m = (x < 4) ? 0u : 255u;
+            const size_t i = (static_cast<size_t>(y) * 8 + x) * 3u;
+            req.mask_image.pixels[i] = req.mask_image.pixels[i + 1] = req.mask_image.pixels[i + 2] = m;
+        }
+    }
+
+    int observed_total_steps = 0;
+    req.on_progress = [&](const haven_diff::GenerationProgress& p) {
+        observed_total_steps = p.total_steps;
+        return true;
+    };
+
+    haven_diff::ImageRgb8 out_img;
+    check(sess.generate(req, out_img, err), err.c_str());
+    check(observed_total_steps == 4, "img2img strength=0.5 should run 4 of 8 steps");
+    check(out_img.valid() && out_img.width == 8 && out_img.height == 8, "Inpaint output dimensions mismatch");
+    const uint8_t unmasked_px = out_img.pixels[0];       // x=0 -> preserved 0.2 * 255 = 51
+    const uint8_t masked_px = out_img.pixels[7 * 3];     // x=7 -> inpainted 0.8 * 255 = 204
+    check(unmasked_px >= 48 && unmasked_px <= 54, "Unmasked region drifted during inpainting");
+    check(masked_px >= 200 && masked_px <= 208, "Masked region failed to converge during inpainting");
+}
+
 } // namespace
 
 int main() {
@@ -1512,7 +1839,9 @@ int main() {
         test_f16_winograd_and_hmb_v2();
         test_lora_overlay_parity();
         test_autocap_and_regional_predictor();
-        std::cout << "ALL 17 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-3C TESTS PASSED (AVX2="
+        test_image_io_mitchell_dehalo_and_esrgan();
+        test_vae_encoder_img2img_and_inpaint();
+        std::cout << "ALL 19 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-4 TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

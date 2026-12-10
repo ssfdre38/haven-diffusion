@@ -4,6 +4,7 @@
 #include "haven_diff/compute.hpp"
 #include "haven_diff/haven_features.hpp"
 #include "haven_diff/haven_memory.hpp"
+#include "haven_diff/image_io.hpp"
 #include "haven_diff/lora.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
@@ -402,12 +403,15 @@ int run_txt2img(int argc, char** argv) {
     std::string bpe_path;
     std::string vae_path;
     std::string taesd_path;
+    std::string init_image_path;
+    std::string mask_image_path;
     std::vector<std::pair<std::string, float>> loras;
     bool use_autocap = false;
     int width = 512;
     int height = 512;
     int steps = 6;
     float cfg = 1.5f;
+    float strength = 0.75f;
     uint64_t seed = 42;
     int tile_sz = 64;
     bool sampler_set = false;
@@ -424,6 +428,9 @@ int run_txt2img(int argc, char** argv) {
         else if (opt == "--bpe") bpe_path = argv[++i];
         else if (opt == "--vae") vae_path = argv[++i];
         else if (opt == "--taesd") taesd_path = argv[++i];
+        else if (opt == "--init-image") init_image_path = argv[++i];
+        else if (opt == "--mask") mask_image_path = argv[++i];
+        else if (opt == "--strength") strength = std::strtof(argv[++i], nullptr);
         else if (opt == "--lora") {
             const std::string spec = argv[++i];
             const size_t sep = spec.rfind(':');
@@ -549,19 +556,37 @@ int run_txt2img(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "haven-diff-cli 0.5.0 | Clean-Room txt2img | Backend=" << active_backend->name() << "\n"
+    std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
+    if (!init_image_path.empty()) {
+        const float sf = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+        const haven_diff::WeightArchive& enc_src = (!vae_path.empty() && ext_vae_archive) ? *ext_vae_archive : *archive;
+        vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(enc_src, *base_backend, err, sf);
+        if (!vae_enc) {
+            std::cerr << "Error creating VAE encoder for img2img: " << err << "\n";
+            return 1;
+        }
+    }
+
+    const char* mode_label = init_image_path.empty()
+        ? "txt2img"
+        : (mask_image_path.empty() ? "img2img" : "inpaint");
+    std::cout << "haven-diff-cli 0.6.0 | Clean-Room " << mode_label << " | Backend=" << active_backend->name() << "\n"
               << "  Checkpoint : " << model_path << " (" << haven_diff::model_family_name(denoiser->family()) << ")\n"
               << "  Tokenizer  : vocab=" << tok->vocab_size() << (bpe_path.empty() ? " (byte-fallback)" : "") << "\n";
     if (lora_stack.adapter_count() > 0) {
         std::cout << "  LoRA Stack : " << lora_stack.adapter_count() << " adapter(s), "
                   << lora_stack.total_delta_count() << " live deltas matched\n";
     }
-    std::cout << "  VAE        : " << vae_kind << " (tile=" << tile_sz << ")\n"
+    std::cout << "  VAE        : " << vae_kind << (vae_enc ? " + AutoencoderKL-Encoder" : "") << " (tile=" << tile_sz << ")\n"
               << "  Params     : " << width << "x" << height << ", steps=" << steps
-              << ", cfg=" << cfg << ", sampler=" << sampler_label(sampler) << ", seed=" << seed << "\n"
+              << ", cfg=" << cfg << ", sampler=" << sampler_label(sampler) << ", seed=" << seed;
+    if (!init_image_path.empty()) {
+        std::cout << ", strength=" << strength;
+    }
+    std::cout << "\n"
               << "  Prompt     : \"" << prompt << "\"\n";
 
-    haven_diff::DiffusionSession session(std::move(text_enc), std::move(denoiser), std::move(vae));
+    haven_diff::DiffusionSession session(std::move(text_enc), std::move(denoiser), std::move(vae), std::move(vae_enc));
 
     haven_diff::GenerationRequest req;
     req.prompt = prompt;
@@ -570,8 +595,24 @@ int run_txt2img(int argc, char** argv) {
     req.height = height;
     req.steps = steps;
     req.cfg_scale = cfg;
+    req.strength = strength;
     req.seed = seed;
     req.sampler = sampler;
+
+    if (!init_image_path.empty()) {
+        if (!haven_diff::load_image_auto(init_image_path, req.init_image, err)) {
+            std::cerr << "Error loading --init-image: " << err << "\n";
+            return 1;
+        }
+        std::cout << "  Init Image : " << init_image_path << " (" << req.init_image.width << "x" << req.init_image.height << ")\n";
+    }
+    if (!mask_image_path.empty()) {
+        if (!haven_diff::load_image_auto(mask_image_path, req.mask_image, err)) {
+            std::cerr << "Error loading --mask: " << err << "\n";
+            return 1;
+        }
+        std::cout << "  Mask Image : " << mask_image_path << " (" << req.mask_image.width << "x" << req.mask_image.height << ")\n";
+    }
 
     auto step_t0 = Clock::now();
     req.on_progress = [&](const haven_diff::GenerationProgress& p) {
@@ -614,11 +655,87 @@ int run_txt2img(int argc, char** argv) {
     return 0;
 }
 
+int run_upscale(int argc, char** argv) {
+    using Clock = std::chrono::steady_clock;
+    const std::string in_path = argv[2];
+    const std::string out_path = argv[3];
+    float scale = 2.0f;
+    std::string esrgan_path;
+    int tile_sz = 128;
+    bool dehalo = true;
+
+    for (int i = 4; i < argc; ++i) {
+        const std::string opt = argv[i];
+        if (opt == "--no-dehalo") { dehalo = false; continue; }
+        if (opt == "--dehalo") { dehalo = true; continue; }
+        if (i + 1 >= argc) break;
+        if (opt == "--scale") scale = std::strtof(argv[++i], nullptr);
+        else if (opt == "--esrgan") esrgan_path = argv[++i];
+        else if (opt == "--tile") tile_sz = std::atoi(argv[++i]);
+    }
+    scale = std::clamp(scale, 0.25f, 4.0f);
+
+    std::string err;
+    haven_diff::ImageRgb8 src;
+    if (!haven_diff::load_image_auto(in_path, src, err)) {
+        std::cerr << "Error loading input image: " << err << "\n";
+        return 1;
+    }
+
+    const int target_w = std::max(1, static_cast<int>(std::lround(src.width * scale)));
+    const int target_h = std::max(1, static_cast<int>(std::lround(src.height * scale)));
+    const auto t0 = Clock::now();
+    haven_diff::ImageRgb8 dst;
+    std::string method = "Mitchell-Netravali";
+
+    if (!esrgan_path.empty()) {
+        auto ar = haven_diff::WeightArchive::open(esrgan_path, err);
+        if (!ar) {
+            std::cerr << "Error opening ESRGAN weights: " << err << "\n";
+            return 1;
+        }
+        auto backend = haven_diff::create_cpu_backend();
+        auto up = haven_diff::EsrganUpscaler::create_auto(*ar, *backend, err);
+        if (!up) {
+            std::cerr << "Error initializing ESRGAN upscaler: " << err << "\n";
+            return 1;
+        }
+        if (!up->upscale(src, dst, err, tile_sz, 12, dehalo)) {
+            std::cerr << "ESRGAN upscale failed: " << err << "\n";
+            return 1;
+        }
+        if (dst.width != target_w || dst.height != target_h) {
+            dst = haven_diff::resize_mitchell_rgb8(dst, target_w, target_h);
+        }
+        method = "ESRGAN-RRDBNet(" + std::to_string(up->scale()) + "x)";
+    } else {
+        dst = haven_diff::resize_mitchell_rgb8(src, target_w, target_h);
+        if (dehalo) {
+            haven_diff::apply_dehalo_rgb8(dst, 0.25f, 6.0f);
+        }
+    }
+
+    const bool saved = ends_with_ci(out_path, ".png")
+        ? haven_diff::save_png(out_path, dst, err)
+        : haven_diff::save_ppm(out_path, dst, err);
+    if (!saved) {
+        std::cerr << "Error saving upscaled image: " << err << "\n";
+        return 1;
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    std::cout << std::fixed << std::setprecision(1)
+              << "Upscaled (" << method << (dehalo ? " + DeHalo" : "") << "): "
+              << src.width << "x" << src.height << " -> " << dst.width << "x" << dst.height
+              << " in " << ms << " ms -> " << out_path << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cout << "haven-diff-cli v0.5.0 (clean-room C++20)\n"
+        std::cout << "haven-diff-cli v0.6.0 (clean-room C++20)\n"
                   << "Usage:\n"
                   << "  haven-diff-cli --version\n"
                   << "  haven-diff-cli --bench\n"
@@ -626,8 +743,10 @@ int main(int argc, char** argv) {
                   << "  haven-diff-cli --hmb-search <vault.hmb> \"<query>\"\n"
                   << "  haven-diff-cli --encode-clip <checkpoint> \"<prompt>\" [--bpe <merges.txt>]\n"
                   << "  haven-diff-cli --decode-vae <vae-or-checkpoint> <out.png|out.ppm> [--lat-size 16] [--seed 42] [--tile 64]\n"
+                  << "  haven-diff-cli --upscale <in.png|ppm> <out.png|ppm> [--scale 2] [--esrgan <model.safetensors>] [--tile 128] [--dehalo|--no-dehalo]\n"
                   << "  haven-diff-cli --txt2img <checkpoint> \"<prompt>\" <out.png|out.ppm> [options]\n"
                   << "    options: --neg \"...\" --bpe <merges.txt> --vae <vae> --taesd <taesd> --lora <path>:<strength>\n"
+                  << "             --init-image <in.png|ppm> --mask <mask.png|ppm> --strength 0.75\n"
                   << "             --width 512 --height 512 --autocap --steps 6 --cfg 1.5 --sampler lcm|euler|euler_trailing|euler_a|dpmpp2m --seed 42 --tile 64\n";
         return 0;
     }
@@ -635,7 +754,7 @@ int main(int argc, char** argv) {
     const std::string arg1 = argv[1];
     if (arg1 == "--version") {
         auto backend = haven_diff::create_cpu_backend();
-        std::cout << "haven-diff-cli 0.5.0 | Backend=" << backend->name()
+        std::cout << "haven-diff-cli 0.6.0 | Backend=" << backend->name()
                   << " | AVX2=" << (haven_diff::compute::has_avx2_runtime() ? "yes" : "no") << "\n";
         return 0;
     }
@@ -643,6 +762,7 @@ int main(int argc, char** argv) {
     if (arg1 == "--bench") return run_benchmarks();
     if (arg1 == "--encode-clip" && argc >= 4) return run_encode_clip(argc, argv);
     if (arg1 == "--decode-vae" && argc >= 4) return run_decode_vae(argc, argv);
+    if (arg1 == "--upscale" && argc >= 4) return run_upscale(argc, argv);
     if (arg1 == "--txt2img" && argc >= 5) return run_txt2img(argc, argv);
 
     if (arg1 == "--hmb-search" && argc >= 4) {

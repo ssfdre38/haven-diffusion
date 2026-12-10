@@ -29,6 +29,17 @@ struct GenerationProgress {
     double timestep = 0.0;
 };
 
+struct ImageRgb8 {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> pixels; // width * height * 3 RGB
+
+    bool valid() const noexcept {
+        return width > 0 && height > 0 &&
+               pixels.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+    }
+};
+
 struct GenerationRequest {
     std::string prompt;
     std::string negative_prompt;
@@ -39,18 +50,10 @@ struct GenerationRequest {
     float flow_shift = 3.0f;
     uint64_t seed = 42;
     SamplerKind sampler = SamplerKind::Euler;
+    ImageRgb8 init_image;  // Optional: enables img2img when valid()
+    ImageRgb8 mask_image;  // Optional: enables inpainting (white=repaint, black=preserve)
+    float strength = 0.75f;
     std::function<bool(const GenerationProgress&)> on_progress; // return false to cancel
-};
-
-struct ImageRgb8 {
-    int width = 0;
-    int height = 0;
-    std::vector<uint8_t> pixels; // width * height * 3 RGB
-
-    bool valid() const noexcept {
-        return width > 0 && height > 0 &&
-               pixels.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
-    }
 };
 
 struct Conditioning {
@@ -93,11 +96,20 @@ public:
                         std::string& error) = 0;
 };
 
+class IVaeEncoder {
+public:
+    virtual ~IVaeEncoder() = default;
+    virtual bool encode(const ImageRgb8& image,
+                        TensorBuffer& out_latent,
+                        std::string& error) = 0;
+};
+
 class DiffusionSession {
 public:
     DiffusionSession(std::unique_ptr<ITextEncoder> text_encoder,
                      std::unique_ptr<IDenoiser> denoiser,
-                     std::unique_ptr<IVaeDecoder> vae_decoder);
+                     std::unique_ptr<IVaeDecoder> vae_decoder,
+                     std::unique_ptr<IVaeEncoder> vae_encoder = nullptr);
 
     bool generate(const GenerationRequest& req, ImageRgb8& out_image, std::string& error);
 
@@ -105,6 +117,7 @@ private:
     std::unique_ptr<ITextEncoder> text_encoder_;
     std::unique_ptr<IDenoiser> denoiser_;
     std::unique_ptr<IVaeDecoder> vae_decoder_;
+    std::unique_ptr<IVaeEncoder> vae_encoder_;
 };
 
 bool save_ppm(const std::string& path, const ImageRgb8& image, std::string& error);
