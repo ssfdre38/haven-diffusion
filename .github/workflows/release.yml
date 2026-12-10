@@ -48,13 +48,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: CLANG64
           update: false
           install: >-
-            mingw-w64-ucrt-x86_64-clang
-            mingw-w64-ucrt-x86_64-openmp
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-openmp
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
       - name: Resolve Version Tag
         id: ver
         shell: pwsh
@@ -72,9 +72,9 @@ jobs:
           ctest --test-dir build --output-on-failure
           mkdir -p dist-stage
           cp build/haven-diff-server.exe build/haven-diff-cli.exe dist-stage/
-          # Bundle every non-system UCRT64 runtime DLL next to the binaries so zero external redistributables are needed
+          # Bundle every non-system CLANG64 runtime DLL next to the binaries so zero external redistributables are needed
           for exe in dist-stage/haven-diff-server.exe dist-stage/haven-diff-cli.exe; do
-            ldd "$exe" | awk '/\/ucrt64\/bin\//{print $3}' | while IFS= read -r dll; do
+            ldd "$exe" | awk '/\/clang64\/bin\//{print $3}' | while IFS= read -r dll; do
               [ -f "$dll" ] && cp -u "$dll" dist-stage/
             done
           done
