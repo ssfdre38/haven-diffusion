@@ -12,7 +12,8 @@ enum class SamplerKind : uint8_t {
     RectifiedFlow = 2,
     EulerAncestral = 3,
     Dpmpp2mKarras = 4,
-    EulerTrailing = 5, // SGM Uniform / Trailing timesteps (ideal for 4-8 step SDXL Lightning & Turbo)
+    EulerTrailing = 5,     // SGM Uniform / Trailing timesteps (ideal for 4-8 step SDXL Lightning & Turbo)
+    RectifiedFlowHeun = 6, // 2nd-order predictor-corrector Heun ODE solver for Rectified Flow (Flux / DiffusionForge)
 };
 
 enum class PredictionType : uint8_t {
@@ -47,6 +48,9 @@ public:
     SamplerKind kind() const noexcept { return kind_; }
     int steps() const noexcept { return static_cast<int>(schedule_.size()); }
     const std::vector<SchedulerStep>& schedule() const noexcept { return schedule_; }
+
+    /// Resolution-dependent Rectified Flow shift (SD3 / Flux / DiffusionForge).
+    static float compute_resolution_flow_shift(int num_tokens) noexcept;
 
     /// Converts raw denoiser output into an x0 (denoised) estimate for the given prediction parameterization.
     static float to_denoised(PredictionType pred_type, float latent_x, float sigma, float model_out) noexcept;

@@ -148,20 +148,26 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
           <option value="dpmpp2m">DPM++ 2M Karras</option>
           <option value="euler">Euler</option>
           <option value="euler_a">Euler Ancestral</option>
+          <option value="flow">Rectified Flow (Euler)</option>
+          <option value="flow_heun">Rectified Flow (Heun 2nd-Order)</option>
         </select>
       </div>
     </div>
 
     <div class="row">
       <div>
-        <label for="loraSel">Live LoRA Overlay</label>
-        <select id="loraSel"><option value="">None</option></select>
+        <label for="loraSel">Live Multi-LoRA Stack</label>
+        <select id="loraSel"><option value="">Select LoRA...</option></select>
       </div>
       <div>
-        <label for="loraStr">LoRA Strength <span class="range-val" id="loraStrVal">0.80</span></label>
-        <input id="loraStr" type="range" min="0" max="1.5" step="0.05" value="0.80" style="width:100%;accent-color:var(--ember);margin-top:8px">
+        <label for="loraStr">Strength <span class="range-val" id="loraStrVal">0.80</span></label>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:4px">
+          <input id="loraStr" type="range" min="0" max="1.5" step="0.05" value="0.80" style="flex:1;accent-color:var(--ember)">
+          <button class="chip" id="addLoraBtn" type="button">+ Stack</button>
+        </div>
       </div>
     </div>
+    <div class="presets" id="loraStackChips" style="margin-top:-4px"></div>
 
     <div class="row">
       <div>
@@ -276,6 +282,29 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
 (() => {
   const $ = id => document.getElementById(id);
   let lastB64 = "", initB64 = "", maskB64 = "";
+  let loraStack = [];
+
+  function renderLoraChips() {
+    const el = $("loraStackChips");
+    el.innerHTML = "";
+    loraStack.forEach((item, idx) => {
+      const b = document.createElement("button");
+      b.className = "chip";
+      b.type = "button";
+      b.textContent = `${item.name} (${item.strength.toFixed(2)}) ×`;
+      b.onclick = () => { loraStack.splice(idx, 1); renderLoraChips(); };
+      el.appendChild(b);
+    });
+  }
+  $("addLoraBtn").onclick = () => {
+    const name = $("loraSel").value;
+    if (!name) return;
+    const strength = Number($("loraStr").value);
+    const existing = loraStack.find(x => x.name === name);
+    if (existing) existing.strength = strength;
+    else loraStack.push({name, strength});
+    renderLoraChips();
+  };
 
   function setBusy(b, msg) {
     $("genBtn").disabled = b;
@@ -449,8 +478,7 @@ summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text);user-sel
       prompt,
       negative_prompt: $("negPrompt").value.trim(),
       model: $("modelSel").value,
-      lora: $("loraSel").value,
-      lora_strength: Number($("loraStr").value),
+      loras: loraStack.length ? loraStack : ($("loraSel").value ? [{name: $("loraSel").value, strength: Number($("loraStr").value)}] : []),
       width: Number($("widthIn").value),
       height: Number($("heightIn").value),
       autocap: $("autocapChk").checked,

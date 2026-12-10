@@ -2,6 +2,8 @@
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
+#include "haven_diff/diffusion_forge.hpp"
+#include "haven_diff/flux.hpp"
 #include "haven_diff/haven_features.hpp"
 #include "haven_diff/haven_memory.hpp"
 #include "haven_diff/image_io.hpp"
@@ -9,6 +11,7 @@
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
+#include "haven_diff/t5.hpp"
 #include "haven_diff/tokenizer.hpp"
 #include "haven_diff/unet.hpp"
 #include "haven_diff/vae.hpp"
@@ -134,6 +137,7 @@ haven_diff::SamplerKind parse_sampler(const std::string& name) {
     if (s == "euler_a" || s == "euler-a" || s == "euler_ancestral") return haven_diff::SamplerKind::EulerAncestral;
     if (s == "dpmpp2m" || s == "dpm++2m" || s == "dpmpp_2m" || s == "karras") return haven_diff::SamplerKind::Dpmpp2mKarras;
     if (s == "euler_trailing" || s == "trailing" || s == "sgm_uniform" || s == "lightning") return haven_diff::SamplerKind::EulerTrailing;
+    if (s == "flow_heun" || s == "heun" || s == "rectified_flow_heun") return haven_diff::SamplerKind::RectifiedFlowHeun;
     if (s == "flow" || s == "rectified_flow") return haven_diff::SamplerKind::RectifiedFlow;
     return haven_diff::SamplerKind::Euler;
 }
@@ -146,6 +150,7 @@ const char* sampler_label(haven_diff::SamplerKind k) noexcept {
         case haven_diff::SamplerKind::EulerTrailing: return "Euler-Trailing(SGM)";
         case haven_diff::SamplerKind::Lcm: return "LCM";
         case haven_diff::SamplerKind::RectifiedFlow: return "RectifiedFlow";
+        case haven_diff::SamplerKind::RectifiedFlowHeun: return "RectifiedFlow-Heun";
     }
     return "Euler";
 }
@@ -403,6 +408,10 @@ int run_txt2img(int argc, char** argv) {
     std::string bpe_path;
     std::string vae_path;
     std::string taesd_path;
+    std::string t5_path;
+    std::string clip_path;
+    std::string spiece_path;
+    std::string clean_tok_path;
     std::string init_image_path;
     std::string mask_image_path;
     std::vector<std::pair<std::string, float>> loras;
@@ -412,6 +421,9 @@ int run_txt2img(int argc, char** argv) {
     int steps = 6;
     float cfg = 1.5f;
     float strength = 0.75f;
+    float guidance = 3.5f;
+    float flow_shift = 3.0f;
+    bool flow_shift_set = false;
     uint64_t seed = 42;
     int tile_sz = 64;
     bool sampler_set = false;
@@ -428,6 +440,12 @@ int run_txt2img(int argc, char** argv) {
         else if (opt == "--bpe") bpe_path = argv[++i];
         else if (opt == "--vae") vae_path = argv[++i];
         else if (opt == "--taesd") taesd_path = argv[++i];
+        else if (opt == "--t5") t5_path = argv[++i];
+        else if (opt == "--clip") clip_path = argv[++i];
+        else if (opt == "--spiece") spiece_path = argv[++i];
+        else if (opt == "--tokenizer") clean_tok_path = argv[++i];
+        else if (opt == "--guidance") guidance = std::strtof(argv[++i], nullptr);
+        else if (opt == "--flow-shift") { flow_shift = std::strtof(argv[++i], nullptr); flow_shift_set = true; }
         else if (opt == "--init-image") init_image_path = argv[++i];
         else if (opt == "--mask") mask_image_path = argv[++i];
         else if (opt == "--strength") strength = std::strtof(argv[++i], nullptr);
@@ -453,17 +471,6 @@ int run_txt2img(int argc, char** argv) {
         }
     }
 
-    if (!sampler_set) {
-        const std::string lp = to_lower(model_path);
-        if (lp.find("lcm") != std::string::npos) {
-            sampler = haven_diff::SamplerKind::Lcm;
-        } else if (lp.find("lightning") != std::string::npos || lp.find("turbo") != std::string::npos) {
-            sampler = haven_diff::SamplerKind::EulerTrailing;
-        } else {
-            sampler = haven_diff::SamplerKind::Dpmpp2mKarras;
-        }
-    }
-
     if (bpe_path.empty()) bpe_path = auto_find_clip_merges();
 
     std::string err;
@@ -474,14 +481,20 @@ int run_txt2img(int argc, char** argv) {
         return 1;
     }
 
-    auto tok = std::make_shared<haven_diff::ClipBpeTokenizer>();
-    if (!bpe_path.empty()) {
-        if (!tok->load_from_merges_file(bpe_path, err)) {
-            std::cerr << "Error loading BPE merges (" << bpe_path << "): " << err << "\n";
-            return 1;
+    const auto detected_fam = haven_diff::detect_model_family(*archive);
+    if (!sampler_set) {
+        if (detected_fam == haven_diff::ModelFamily::DiffusionForgeDiT || detected_fam == haven_diff::ModelFamily::FluxDiT) {
+            sampler = haven_diff::SamplerKind::RectifiedFlow;
+        } else {
+            const std::string lp = to_lower(model_path);
+            if (lp.find("lcm") != std::string::npos) {
+                sampler = haven_diff::SamplerKind::Lcm;
+            } else if (lp.find("lightning") != std::string::npos || lp.find("turbo") != std::string::npos || lp.find("sdxs") != std::string::npos) {
+                sampler = haven_diff::SamplerKind::EulerTrailing;
+            } else {
+                sampler = haven_diff::SamplerKind::Dpmpp2mKarras;
+            }
         }
-    } else {
-        std::cerr << "Warning: No CLIP merges.txt found; pass --bpe <path> for proper English tokenization.\n";
     }
 
     auto base_backend = haven_diff::create_cpu_backend();
@@ -500,16 +513,167 @@ int run_txt2img(int argc, char** argv) {
         active_backend = lora_backend.get();
     }
 
-    auto text_enc = haven_diff::ClipConditioningEncoder::create_from_archive(*archive, *active_backend, tok, err);
-    if (!text_enc) {
-        std::cerr << "Error creating CLIP encoder: " << err << "\n";
-        return 1;
-    }
+    std::unique_ptr<haven_diff::WeightArchive> ext_vae_archive;
+    std::unique_ptr<haven_diff::WeightArchive> ext_t5_archive;
+    std::unique_ptr<haven_diff::WeightArchive> ext_clip_archive;
+    std::unique_ptr<haven_diff::ITextEncoder> text_enc;
+    std::unique_ptr<haven_diff::IDenoiser> denoiser;
+    std::unique_ptr<haven_diff::IVaeDecoder> vae;
+    std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
+    std::string vae_kind = "AutoencoderKL(embedded)";
+    std::string tok_info;
 
-    auto denoiser = haven_diff::UnetDenoiser::create_auto(*archive, *active_backend, err);
-    if (!denoiser) {
-        std::cerr << "Error creating UNet denoiser: " << err << "\n";
-        return 1;
+    if (detected_fam == haven_diff::ModelFamily::DiffusionForgeDiT) {
+        auto cr_tok = std::make_shared<haven_diff::CleanRoomTokenizer>();
+        if (!clean_tok_path.empty()) {
+            if (!cr_tok->load_from_file(clean_tok_path, err)) {
+                std::cerr << "Error loading CleanRoom tokenizer: " << err << "\n";
+                return 1;
+            }
+        } else if (auto it = archive->metadata().find("haven_bundle.tokenizer_json"); it != archive->metadata().end()) {
+            if (!cr_tok->load_from_json_string(it->second, err)) {
+                std::cerr << "Error loading embedded HavenBundle tokenizer: " << err << "\n";
+                return 1;
+            }
+        }
+        tok_info = "CleanRoom(vocab=" + std::to_string(cr_tok->vocab_size()) + ")";
+        text_enc = haven_diff::CleanRoomTextEncoder::create_auto(*archive, *active_backend, cr_tok, err);
+        if (!text_enc) { std::cerr << "Error creating CleanRoomTextEncoder: " << err << "\n"; return 1; }
+        auto hdit = haven_diff::HavenDitDenoiser::create_auto(*archive, *active_backend, err);
+        if (!hdit) { std::cerr << "Error creating HavenDiT: " << err << "\n"; return 1; }
+        if (!flow_shift_set) {
+            const int n_tok = std::max(1, (height / hdit->spatial_compression() / hdit->config().patch_size) *
+                                          (width / hdit->spatial_compression() / hdit->config().patch_size));
+            flow_shift = haven_diff::NoiseScheduler::compute_resolution_flow_shift(n_tok);
+        }
+        denoiser = std::move(hdit);
+        const haven_diff::WeightArchive* vae_ar = archive.get();
+        if (!vae_path.empty()) {
+            ext_vae_archive = haven_diff::WeightArchive::open(vae_path, err);
+            if (!ext_vae_archive) { std::cerr << "Error opening VAE: " << err << "\n"; return 1; }
+            vae_ar = ext_vae_archive.get();
+        }
+        vae = haven_diff::CleanRoomVaeDecoder::create_auto(*vae_ar, *base_backend, err);
+        vae_kind = "CleanRoomVAE";
+        if (!vae) { std::cerr << "Error creating CleanRoomVAE decoder: " << err << "\n"; return 1; }
+        if (!init_image_path.empty()) {
+            vae_enc = haven_diff::CleanRoomVaeEncoder::create_auto(*vae_ar, *base_backend, err);
+            if (!vae_enc) { std::cerr << "Error creating CleanRoomVAE encoder: " << err << "\n"; return 1; }
+        }
+    } else if (detected_fam == haven_diff::ModelFamily::FluxDiT) {
+        auto fdit = haven_diff::FluxDitDenoiser::create_auto(*archive, *active_backend, err);
+        if (!fdit) { std::cerr << "Error creating Flux MMDiT: " << err << "\n"; return 1; }
+        denoiser = std::move(fdit);
+
+        auto sp_tok = std::make_shared<haven_diff::T5SentencePieceTokenizer>();
+        if (!spiece_path.empty()) {
+            const bool ok_sp = ends_with_ci(spiece_path, ".json")
+                ? sp_tok->load_from_tokenizer_json(spiece_path, err)
+                : sp_tok->load_from_spiece_model(spiece_path, err);
+            if (!ok_sp) { std::cerr << "Error loading T5 SentencePiece: " << err << "\n"; return 1; }
+        }
+        const haven_diff::WeightArchive* t5_ar = archive.get();
+        if (!t5_path.empty()) {
+            ext_t5_archive = haven_diff::WeightArchive::open(t5_path, err);
+            if (!ext_t5_archive) { std::cerr << "Error opening T5 archive: " << err << "\n"; return 1; }
+            t5_ar = ext_t5_archive.get();
+        }
+        auto t5 = haven_diff::T5EncoderModel::create_auto(*t5_ar, *active_backend, sp_tok, err, 256);
+        if (!t5) { std::cerr << "Error creating T5 encoder (pass --t5 <t5-xxl.gguf|safetensors>): " << err << "\n"; return 1; }
+
+        std::unique_ptr<haven_diff::ITextEncoder> clip_l;
+        if (!clip_path.empty()) {
+            ext_clip_archive = haven_diff::WeightArchive::open(clip_path, err);
+            if (!ext_clip_archive) { std::cerr << "Error opening CLIP-L archive: " << err << "\n"; return 1; }
+            auto bpe_tok = std::make_shared<haven_diff::ClipBpeTokenizer>();
+            if (!bpe_path.empty()) bpe_tok->load_from_merges_file(bpe_path, err);
+            clip_l = haven_diff::ClipConditioningEncoder::create_from_archive(*ext_clip_archive, *active_backend, bpe_tok, err);
+            if (!clip_l) { std::cerr << "Error creating Flux CLIP-L encoder: " << err << "\n"; return 1; }
+        }
+        tok_info = "SentencePiece(vocab=" + std::to_string(sp_tok->vocab_size()) + ")" + (clip_l ? " + CLIP-L" : "");
+        text_enc = std::make_unique<haven_diff::FluxConditioningEncoder>(std::move(clip_l), std::move(t5));
+
+        const haven_diff::WeightArchive* vae_ar = archive.get();
+        if (!vae_path.empty()) {
+            ext_vae_archive = haven_diff::WeightArchive::open(vae_path, err);
+            if (!ext_vae_archive) { std::cerr << "Error opening Flux VAE: " << err << "\n"; return 1; }
+            vae_ar = ext_vae_archive.get();
+        }
+        haven_diff::VaeDecodeOptions vopts;
+        vopts.scale_factor = 0.3611f;
+        vopts.shift_factor = 0.1159f;
+        vopts.tile_size = tile_sz;
+        vae = haven_diff::AutoencoderKlDecoder::create_auto(*vae_ar, *base_backend, err, vopts);
+        vae_kind = "Flux-16ch-AutoencoderKL";
+        if (!vae) { std::cerr << "Error creating Flux 16ch VAE decoder (pass --vae <ae.safetensors>): " << err << "\n"; return 1; }
+        if (!init_image_path.empty()) {
+            vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(*vae_ar, *base_backend, err, vopts.scale_factor, vopts.shift_factor);
+            if (!vae_enc) { std::cerr << "Error creating Flux VAE encoder: " << err << "\n"; return 1; }
+        }
+    } else {
+        auto tok = std::make_shared<haven_diff::ClipBpeTokenizer>();
+        if (!bpe_path.empty()) {
+            if (!tok->load_from_merges_file(bpe_path, err)) {
+                std::cerr << "Error loading BPE merges (" << bpe_path << "): " << err << "\n";
+                return 1;
+            }
+        } else {
+            std::cerr << "Warning: No CLIP merges.txt found; pass --bpe <path> for proper English tokenization.\n";
+        }
+        tok_info = "CLIP-BPE(vocab=" + std::to_string(tok->vocab_size()) + ")";
+
+        text_enc = haven_diff::ClipConditioningEncoder::create_from_archive(*archive, *active_backend, tok, err);
+        if (!text_enc) {
+            std::cerr << "Error creating CLIP encoder: " << err << "\n";
+            return 1;
+        }
+
+        denoiser = haven_diff::UnetDenoiser::create_auto(*archive, *active_backend, err);
+        if (!denoiser) {
+            std::cerr << "Error creating UNet denoiser: " << err << "\n";
+            return 1;
+        }
+
+        if (!taesd_path.empty()) {
+            ext_vae_archive = haven_diff::WeightArchive::open(taesd_path, err);
+            if (!ext_vae_archive) {
+                std::cerr << "Error opening TAESD: " << err << "\n";
+                return 1;
+            }
+            vae = haven_diff::TaesdDecoder::create_auto(*ext_vae_archive, *base_backend, err);
+            vae_kind = "TAESD";
+        } else if (!vae_path.empty()) {
+            ext_vae_archive = haven_diff::WeightArchive::open(vae_path, err);
+            if (!ext_vae_archive) {
+                std::cerr << "Error opening external VAE: " << err << "\n";
+                return 1;
+            }
+            haven_diff::VaeDecodeOptions vopts;
+            vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+            vopts.tile_size = tile_sz;
+            vae = haven_diff::AutoencoderKlDecoder::create_auto(*ext_vae_archive, *base_backend, err, vopts);
+            vae_kind = "AutoencoderKL(external)";
+        } else {
+            haven_diff::VaeDecodeOptions vopts;
+            vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+            vopts.tile_size = tile_sz;
+            vae = haven_diff::AutoencoderKlDecoder::create_auto(*archive, *base_backend, err, vopts);
+        }
+
+        if (!vae) {
+            std::cerr << "Error creating VAE decoder: " << err << "\n";
+            return 1;
+        }
+
+        if (!init_image_path.empty()) {
+            const float sf = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+            const haven_diff::WeightArchive& enc_src = (!vae_path.empty() && ext_vae_archive) ? *ext_vae_archive : *archive;
+            vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(enc_src, *base_backend, err, sf);
+            if (!vae_enc) {
+                std::cerr << "Error creating VAE encoder for img2img: " << err << "\n";
+                return 1;
+            }
+        }
     }
 
     if (use_autocap) {
@@ -521,63 +685,17 @@ int run_txt2img(int argc, char** argv) {
         }
     }
 
-    std::unique_ptr<haven_diff::WeightArchive> ext_vae_archive;
-    std::unique_ptr<haven_diff::IVaeDecoder> vae;
-    std::string vae_kind = "AutoencoderKL(embedded)";
-
-    if (!taesd_path.empty()) {
-        ext_vae_archive = haven_diff::WeightArchive::open(taesd_path, err);
-        if (!ext_vae_archive) {
-            std::cerr << "Error opening TAESD: " << err << "\n";
-            return 1;
-        }
-        vae = haven_diff::TaesdDecoder::create_auto(*ext_vae_archive, *base_backend, err);
-        vae_kind = "TAESD";
-    } else if (!vae_path.empty()) {
-        ext_vae_archive = haven_diff::WeightArchive::open(vae_path, err);
-        if (!ext_vae_archive) {
-            std::cerr << "Error opening external VAE: " << err << "\n";
-            return 1;
-        }
-        haven_diff::VaeDecodeOptions vopts;
-        vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
-        vopts.tile_size = tile_sz;
-        vae = haven_diff::AutoencoderKlDecoder::create_auto(*ext_vae_archive, *base_backend, err, vopts);
-        vae_kind = "AutoencoderKL(external)";
-    } else {
-        haven_diff::VaeDecodeOptions vopts;
-        vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
-        vopts.tile_size = tile_sz;
-        vae = haven_diff::AutoencoderKlDecoder::create_auto(*archive, *base_backend, err, vopts);
-    }
-
-    if (!vae) {
-        std::cerr << "Error creating VAE decoder: " << err << "\n";
-        return 1;
-    }
-
-    std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
-    if (!init_image_path.empty()) {
-        const float sf = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
-        const haven_diff::WeightArchive& enc_src = (!vae_path.empty() && ext_vae_archive) ? *ext_vae_archive : *archive;
-        vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(enc_src, *base_backend, err, sf);
-        if (!vae_enc) {
-            std::cerr << "Error creating VAE encoder for img2img: " << err << "\n";
-            return 1;
-        }
-    }
-
     const char* mode_label = init_image_path.empty()
         ? "txt2img"
         : (mask_image_path.empty() ? "img2img" : "inpaint");
-    std::cout << "haven-diff-cli 0.6.0 | Clean-Room " << mode_label << " | Backend=" << active_backend->name() << "\n"
+    std::cout << "haven-diff-cli 0.7.0 | Clean-Room " << mode_label << " | Backend=" << active_backend->name() << "\n"
               << "  Checkpoint : " << model_path << " (" << haven_diff::model_family_name(denoiser->family()) << ")\n"
-              << "  Tokenizer  : vocab=" << tok->vocab_size() << (bpe_path.empty() ? " (byte-fallback)" : "") << "\n";
+              << "  Tokenizer  : " << tok_info << "\n";
     if (lora_stack.adapter_count() > 0) {
         std::cout << "  LoRA Stack : " << lora_stack.adapter_count() << " adapter(s), "
                   << lora_stack.total_delta_count() << " live deltas matched\n";
     }
-    std::cout << "  VAE        : " << vae_kind << (vae_enc ? " + AutoencoderKL-Encoder" : "") << " (tile=" << tile_sz << ")\n"
+    std::cout << "  VAE        : " << vae_kind << (vae_enc ? " + Encoder" : "") << " (tile=" << tile_sz << ")\n"
               << "  Params     : " << width << "x" << height << ", steps=" << steps
               << ", cfg=" << cfg << ", sampler=" << sampler_label(sampler) << ", seed=" << seed;
     if (!init_image_path.empty()) {
@@ -595,6 +713,8 @@ int run_txt2img(int argc, char** argv) {
     req.height = height;
     req.steps = steps;
     req.cfg_scale = cfg;
+    req.flow_shift = flow_shift;
+    req.guidance = guidance;
     req.strength = strength;
     req.seed = seed;
     req.sampler = sampler;
@@ -731,35 +851,70 @@ int run_upscale(int argc, char** argv) {
     return 0;
 }
 
+int run_parity(int argc, char** argv) {
+    const std::string path_a = argv[2];
+    const std::string path_b = argv[3];
+    double min_cos = 0.995;
+    for (int i = 4; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--min-cosine") min_cos = std::strtod(argv[++i], nullptr);
+    }
+
+    std::string err;
+    haven_diff::ImageRgb8 a, b;
+    if (!haven_diff::load_image_auto(path_a, a, err) || !haven_diff::load_image_auto(path_b, b, err)) {
+        std::cerr << "Error loading parity images: " << err << "\n";
+        return 1;
+    }
+    const auto m = haven_diff::compute_image_parity(a, b);
+    if (!m.valid) {
+        std::cerr << "Parity failed: dimension mismatch (" << a.width << "x" << a.height
+                  << " vs " << b.width << "x" << b.height << ")\n";
+        return 1;
+    }
+    const bool pass = (m.cosine >= min_cos);
+    std::cout << std::fixed << std::setprecision(4)
+              << "Golden Parity Report (" << a.width << "x" << a.height << ")\n"
+              << "  Image A    : " << path_a << "\n"
+              << "  Image B    : " << path_b << "\n"
+              << "  Cosine     : " << m.cosine << " (gate >= " << min_cos << " -> " << (pass ? "PASS" : "FAIL") << ")\n"
+              << "  SSIM       : " << m.ssim << "\n"
+              << "  PSNR       : " << std::setprecision(2) << m.psnr_db << " dB\n"
+              << "  MSE        : " << m.mse << " | MaxAbsDiff=" << m.max_abs_diff << "/255\n";
+    return pass ? 0 : 2;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cout << "haven-diff-cli v0.6.0 (clean-room C++20)\n"
+        std::cout << "haven-diff-cli v0.7.0 (clean-room C++20)\n"
                   << "Usage:\n"
                   << "  haven-diff-cli --version\n"
                   << "  haven-diff-cli --bench\n"
                   << "  haven-diff-cli --inspect <path-to-safetensors-or-gguf>\n"
                   << "  haven-diff-cli --hmb-search <vault.hmb> \"<query>\"\n"
+                  << "  haven-diff-cli --parity <ref.png|ppm> <cand.png|ppm> [--min-cosine 0.995]\n"
                   << "  haven-diff-cli --encode-clip <checkpoint> \"<prompt>\" [--bpe <merges.txt>]\n"
                   << "  haven-diff-cli --decode-vae <vae-or-checkpoint> <out.png|out.ppm> [--lat-size 16] [--seed 42] [--tile 64]\n"
                   << "  haven-diff-cli --upscale <in.png|ppm> <out.png|ppm> [--scale 2] [--esrgan <model.safetensors>] [--tile 128] [--dehalo|--no-dehalo]\n"
                   << "  haven-diff-cli --txt2img <checkpoint> \"<prompt>\" <out.png|out.ppm> [options]\n"
-                  << "    options: --neg \"...\" --bpe <merges.txt> --vae <vae> --taesd <taesd> --lora <path>:<strength>\n"
-                  << "             --init-image <in.png|ppm> --mask <mask.png|ppm> --strength 0.75\n"
-                  << "             --width 512 --height 512 --autocap --steps 6 --cfg 1.5 --sampler lcm|euler|euler_trailing|euler_a|dpmpp2m --seed 42 --tile 64\n";
+                  << "    options: --neg \"...\" --bpe <merges.txt> --vae <vae> --taesd <taesd> --t5 <t5> --clip <clip_l> --spiece <spiece.model> --tokenizer <tok.json>\n"
+                  << "             --lora <path>:<strength> (repeatable) --init-image <in.png|ppm> --mask <mask.png|ppm> --strength 0.75\n"
+                  << "             --width 512 --height 512 --autocap --steps 6 --cfg 1.5 --guidance 3.5 --flow-shift 3.0\n"
+                  << "             --sampler lcm|euler|euler_trailing|euler_a|dpmpp2m|flow|flow_heun --seed 42 --tile 64\n";
         return 0;
     }
 
     const std::string arg1 = argv[1];
     if (arg1 == "--version") {
         auto backend = haven_diff::create_cpu_backend();
-        std::cout << "haven-diff-cli 0.6.0 | Backend=" << backend->name()
+        std::cout << "haven-diff-cli 0.7.0 | Backend=" << backend->name()
                   << " | AVX2=" << (haven_diff::compute::has_avx2_runtime() ? "yes" : "no") << "\n";
         return 0;
     }
 
     if (arg1 == "--bench") return run_benchmarks();
+    if (arg1 == "--parity" && argc >= 4) return run_parity(argc, argv);
     if (arg1 == "--encode-clip" && argc >= 4) return run_encode_clip(argc, argv);
     if (arg1 == "--decode-vae" && argc >= 4) return run_decode_vae(argc, argv);
     if (arg1 == "--upscale" && argc >= 4) return run_upscale(argc, argv);

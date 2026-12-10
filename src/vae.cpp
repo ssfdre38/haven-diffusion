@@ -436,29 +436,30 @@ bool AutoencoderKlDecoder::run_mid_attention(const std::string& attn_prefix,
 }
 
 bool AutoencoderKlDecoder::decode_tile_f32(const float* lat_tile,
+                                           int lat_c,
                                            int th,
                                            int tw,
                                            float* rgb_tile_out,
                                            std::string& error) {
-    const size_t lat_n = 4u * static_cast<size_t>(th) * static_cast<size_t>(tw);
+    const size_t lat_n = static_cast<size_t>(lat_c) * static_cast<size_t>(th) * static_cast<size_t>(tw);
     std::vector<float> lat_scaled(lat_n);
     const float inv_sf = (opts_.scale_factor > 1e-8f) ? (1.0f / opts_.scale_factor) : 1.0f;
-    for (size_t i = 0; i < lat_n; ++i) lat_scaled[i] = lat_tile[i] * inv_sf;
+    for (size_t i = 0; i < lat_n; ++i) lat_scaled[i] = lat_tile[i] * inv_sf + opts_.shift_factor;
 
-    // Optional post_quant_conv (1x1, 4 -> 4)
+    // Optional post_quant_conv (1x1, lat_c -> lat_c)
     std::vector<float> cur = std::move(lat_scaled);
     auto pq_w = archive_->find_tensor(prefix_ + "post_quant_conv.weight");
     if (pq_w && pq_w->valid()) {
         auto pq_b = archive_->find_tensor(prefix_ + "post_quant_conv.bias");
         std::vector<float> post(lat_n);
-        if (!backend_->conv2d_nchw(cur.data(), *pq_w, pq_b ? &(*pq_b) : nullptr, post.data(), 4, th, tw, 4, 1, 1, 1, 0, &arena_)) {
+        if (!backend_->conv2d_nchw(cur.data(), *pq_w, pq_b ? &(*pq_b) : nullptr, post.data(), lat_c, th, tw, lat_c, 1, 1, 1, 0, &arena_)) {
             error = "VAE post_quant_conv failed";
             return false;
         }
         cur.swap(post);
     }
 
-    // decoder.conv_in (4 -> mid_ch, 3x3)
+    // decoder.conv_in (lat_c -> mid_ch, 3x3)
     auto cin_w = require_vae_tensor(*archive_, prefix_ + "decoder.conv_in.weight", error);
     auto cin_b = archive_->find_tensor(prefix_ + "decoder.conv_in.bias");
     if (!cin_w || cin_w->shape.dims.size() != 4) {
@@ -470,7 +471,7 @@ bool AutoencoderKlDecoder::decode_tile_f32(const float* lat_tile,
     int w = tw;
 
     std::vector<float> nxt(static_cast<size_t>(cur_ch) * h * w);
-    if (!backend_->conv2d_nchw(cur.data(), *cin_w, cin_b ? &(*cin_b) : nullptr, nxt.data(), 4, h, w, cur_ch, 3, 3, 1, 1, &arena_)) {
+    if (!backend_->conv2d_nchw(cur.data(), *cin_w, cin_b ? &(*cin_b) : nullptr, nxt.data(), lat_c, h, w, cur_ch, 3, 3, 1, 1, &arena_)) {
         error = "VAE decoder.conv_in failed";
         return false;
     }
@@ -569,11 +570,12 @@ bool AutoencoderKlDecoder::decode_to_f32(const TensorBuffer& latent,
         error = "AutoencoderKlDecoder not initialized";
         return false;
     }
-    if (latent.shape().dims.size() != 4 || latent.shape().dims[0] != 1 || latent.shape().dims[1] != 4) {
-        error = "AutoencoderKlDecoder expects latent shape [1, 4, H, W]";
+    if (latent.shape().dims.size() != 4 || latent.shape().dims[0] != 1 || latent.shape().dims[1] <= 0) {
+        error = "AutoencoderKlDecoder expects latent shape [1, C, H, W]";
         return false;
     }
 
+    const int lat_c = static_cast<int>(latent.shape().dims[1]);
     const int lh = static_cast<int>(latent.shape().dims[2]);
     const int lw = static_cast<int>(latent.shape().dims[3]);
 
@@ -593,7 +595,7 @@ bool AutoencoderKlDecoder::decode_to_f32(const TensorBuffer& latent,
 
     // Untiled fast path when tiling disabled or entire latent fits within one tile
     if (opts_.tile_size <= 0 || (lh <= opts_.tile_size && lw <= opts_.tile_size)) {
-        return decode_tile_f32(latent.f32_data(), lh, lw, out_rgb_nchw.f32_data(), error);
+        return decode_tile_f32(latent.f32_data(), lat_c, lh, lw, out_rgb_nchw.f32_data(), error);
     }
 
     // Feathered tiled decoding: keeps peak CPU RAM bounded for 1024x1024+ outputs
@@ -630,8 +632,8 @@ bool AutoencoderKlDecoder::decode_to_f32(const TensorBuffer& latent,
             const int x0 = xs[xi];
             const int tw = std::min(tile_sz, lw - x0);
 
-            std::vector<float> lat_tile(4u * static_cast<size_t>(th) * static_cast<size_t>(tw));
-            for (int c = 0; c < 4; ++c) {
+            std::vector<float> lat_tile(static_cast<size_t>(lat_c) * static_cast<size_t>(th) * static_cast<size_t>(tw));
+            for (int c = 0; c < lat_c; ++c) {
                 for (int r = 0; r < th; ++r) {
                     std::memcpy(
                         lat_tile.data() + (static_cast<size_t>(c) * th + r) * tw,
@@ -643,7 +645,7 @@ bool AutoencoderKlDecoder::decode_to_f32(const TensorBuffer& latent,
             const int oth = th * scale;
             const int otw = tw * scale;
             std::vector<float> rgb_tile(3u * static_cast<size_t>(oth) * static_cast<size_t>(otw));
-            if (!decode_tile_f32(lat_tile.data(), th, tw, rgb_tile.data(), error)) {
+            if (!decode_tile_f32(lat_tile.data(), lat_c, th, tw, rgb_tile.data(), error)) {
                 return false;
             }
 
@@ -706,17 +708,20 @@ bool AutoencoderKlDecoder::decode(const TensorBuffer& latent, ImageRgb8& out_ima
 AutoencoderKlEncoder::AutoencoderKlEncoder(const WeightArchive& archive,
                                            IDiffBackend& backend,
                                            std::string prefix,
-                                           float scale_factor)
+                                           float scale_factor,
+                                           float shift_factor)
     : archive_(&archive),
       backend_(&backend),
       prefix_(std::move(prefix)),
       scale_factor_(scale_factor),
+      shift_factor_(shift_factor),
       arena_(32u * 1024u * 1024u) {}
 
 std::unique_ptr<AutoencoderKlEncoder> AutoencoderKlEncoder::create_auto(const WeightArchive& archive,
                                                                         IDiffBackend& backend,
                                                                         std::string& error,
-                                                                        float scale_factor) {
+                                                                        float scale_factor,
+                                                                        float shift_factor) {
     const char* prefixes[] = {"", "first_stage_model."};
     for (const char* p : prefixes) {
         if (archive.find_tensor(std::string(p) + "encoder.conv_in.weight").has_value() &&
@@ -725,7 +730,7 @@ std::unique_ptr<AutoencoderKlEncoder> AutoencoderKlEncoder::create_auto(const We
                 std::fabs(scale_factor - 0.13025f) < 1e-6f) {
                 scale_factor = 0.18215f;
             }
-            return std::make_unique<AutoencoderKlEncoder>(archive, backend, p, scale_factor);
+            return std::make_unique<AutoencoderKlEncoder>(archive, backend, p, scale_factor, shift_factor);
         }
     }
     error = "No AutoencoderKL encoder.conv_in.weight found in archive";
@@ -984,13 +989,13 @@ bool AutoencoderKlEncoder::encode(const ImageRgb8& image,
         moments.swap(qout);
     }
 
-    // Extract mean channels [0..lat_c-1] and scale by scale_factor
+    // Extract mean channels [0..lat_c-1] and apply (mu - shift_factor) * scale_factor
     const int lat_c = std::max(1, moments_ch / 2);
     out_latent = TensorBuffer(DType::F32, {1, lat_c, h, w});
     const size_t lat_n = static_cast<size_t>(lat_c) * h * w;
     float* dst = out_latent.f32_data();
     for (size_t i = 0; i < lat_n; ++i) {
-        dst[i] = moments[i] * scale_factor_;
+        dst[i] = (moments[i] - shift_factor_) * scale_factor_;
     }
     return true;
 }

@@ -558,7 +558,7 @@ bool ClipConditioningEncoder::encode(const std::string& prompt,
     const ClipTextModel* model = clip_l_ ? clip_l_.get() : clip_g_.get();
     const auto chunks = tokenizer_->encode_weighted(prompt, model->config().max_position, model->config().pad_token_id);
     ClipForwardOutput res;
-    if (!model->forward(chunks.front(), res, error, clip_g_ != nullptr, &arena_)) {
+    if (!model->forward(chunks.front(), res, error, true, &arena_)) {
         return false;
     }
     out.context = std::move(res.hidden_states);

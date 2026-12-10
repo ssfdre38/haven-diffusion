@@ -2,6 +2,8 @@
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
+#include "haven_diff/diffusion_forge.hpp"
+#include "haven_diff/flux.hpp"
 #include "haven_diff/haven_features.hpp"
 #include "haven_diff/haven_memory.hpp"
 #include "haven_diff/image_io.hpp"
@@ -9,6 +11,7 @@
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/quant.hpp"
 #include "haven_diff/scheduler.hpp"
+#include "haven_diff/t5.hpp"
 #include "haven_diff/tensor.hpp"
 #include "haven_diff/tokenizer.hpp"
 #include "haven_diff/unet.hpp"
@@ -817,11 +820,33 @@ struct MiniSafetensorsBuilder {
         add_f32(std::move(name), std::move(shape), std::move(v));
     }
 
+    std::vector<std::pair<std::string, std::string>> meta;
+    void add_meta(std::string k, std::string v) { meta.emplace_back(std::move(k), std::move(v)); }
+
     void write_to(const std::filesystem::path& path) const {
         std::string hdr = "{";
+        bool first_entry = true;
+        if (!meta.empty()) {
+            hdr += "\"__metadata__\":{";
+            for (size_t i = 0; i < meta.size(); ++i) {
+                if (i) hdr += ",";
+                auto esc = [](const std::string& s) {
+                    std::string o;
+                    for (char c : s) {
+                        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+                        else o.push_back(c);
+                    }
+                    return o;
+                };
+                hdr += "\"" + esc(meta[i].first) + "\":\"" + esc(meta[i].second) + "\"";
+            }
+            hdr += "}";
+            first_entry = false;
+        }
         size_t off = 0;
         for (size_t i = 0; i < recs.size(); ++i) {
-            if (i) hdr += ",";
+            if (!first_entry) hdr += ",";
+            first_entry = false;
             const size_t bytes = recs[i].data.size() * sizeof(float);
             hdr += "\"" + recs[i].name + "\":{\"dtype\":\"F32\",\"shape\":[";
             for (size_t j = 0; j < recs[i].shape.size(); ++j) {
@@ -1818,6 +1843,482 @@ void test_vae_encoder_img2img_and_inpaint() {
     check(masked_px >= 200 && masked_px <= 208, "Masked region failed to converge during inpainting");
 }
 
+// ============================================================================
+// 20. DiffusionForge Sovereign HavenBundle (CleanRoomTokenizer + Text + HavenDiT + CleanRoomVAE)
+// ============================================================================
+void test_diffusion_forge_haven_bundle() {
+    haven_diff::DeterministicRng rng(2020);
+    auto backend = haven_diff::create_cpu_backend();
+
+    constexpr int V = 64, MaxTok = 8, TD = 16;
+    constexpr int C = 4, P = 2, PatchDim = C * P * P;
+    constexpr int D = 16, H = 2, HD = D / H, FFN = 32;
+    constexpr int BaseCh = 4; // 4x downsample mults [1, 2, 4] -> mid_ch = 16
+
+    MiniSafetensorsBuilder sb;
+    sb.add_meta("modelspec.architecture", "haven_bundle");
+    sb.add_meta("haven_bundle.tokenizer_json",
+                "{\"vocab\":{\"<pad>\":0,\"<unk>\":1,\"<bos>\":2,\"<eos>\":3,\"red\":4,\"dragon\":5,\"@@a\":6}}");
+    sb.add_meta("haven_vae.scaling_factor", "0.5");
+    sb.add_meta("haven_text.config_json", "{\"vocab_size\":64,\"hidden_dim\":16,\"depth\":1,\"num_heads\":2,\"max_tokens\":8}");
+    sb.add_meta("haven_dit.config_json", "{\"latent_channels\":4,\"patch_size\":2,\"hidden_dim\":16,\"depth\":1,\"num_heads\":2,\"swiglu_hidden_dim\":32,\"text_dim\":16,\"max_text_tokens\":8}");
+
+    // Text Encoder (text_encoder.*)
+    sb.add_normal("text_encoder.token_emb.weight", {V, TD}, rng, 0.1f);
+    sb.add_normal("text_encoder.pos_emb", {1, MaxTok, TD}, rng, 0.02f);
+    sb.add_filled("text_encoder.encoder.layers.0.norm1.weight", {TD}, 1.0f);
+    sb.add_filled("text_encoder.encoder.layers.0.norm1.bias", {TD}, 0.0f);
+    sb.add_normal("text_encoder.encoder.layers.0.self_attn.in_proj_weight", {3 * TD, TD}, rng, 0.1f);
+    sb.add_filled("text_encoder.encoder.layers.0.self_attn.in_proj_bias", {3 * TD}, 0.0f);
+    sb.add_normal("text_encoder.encoder.layers.0.self_attn.out_proj.weight", {TD, TD}, rng, 0.1f);
+    sb.add_filled("text_encoder.encoder.layers.0.self_attn.out_proj.bias", {TD}, 0.0f);
+    sb.add_filled("text_encoder.encoder.layers.0.norm2.weight", {TD}, 1.0f);
+    sb.add_filled("text_encoder.encoder.layers.0.norm2.bias", {TD}, 0.0f);
+    sb.add_normal("text_encoder.encoder.layers.0.linear1.weight", {TD * 4, TD}, rng, 0.1f);
+    sb.add_filled("text_encoder.encoder.layers.0.linear1.bias", {TD * 4}, 0.0f);
+    sb.add_normal("text_encoder.encoder.layers.0.linear2.weight", {TD, TD * 4}, rng, 0.1f);
+    sb.add_filled("text_encoder.encoder.layers.0.linear2.bias", {TD}, 0.0f);
+    sb.add_filled("text_encoder.final_norm.weight", {TD}, 1.0f);
+    sb.add_filled("text_encoder.final_norm.bias", {TD}, 0.0f);
+
+    // HavenDiT (dit.*)
+    sb.add_normal("dit.patch_embed.weight", {D, PatchDim}, rng, 0.1f);
+    sb.add_filled("dit.patch_embed.bias", {D}, 0.0f);
+    sb.add_normal("dit.t_embedder.mlp.0.weight", {D, 256}, rng, 0.05f);
+    sb.add_filled("dit.t_embedder.mlp.0.bias", {D}, 0.0f);
+    sb.add_normal("dit.t_embedder.mlp.2.weight", {D, D}, rng, 0.05f);
+    sb.add_filled("dit.t_embedder.mlp.2.bias", {D}, 0.0f);
+    sb.add_normal("dit.text_proj.weight", {D, TD}, rng, 0.1f);
+    sb.add_filled("dit.text_proj.bias", {D}, 0.0f);
+
+    const std::string bp = "dit.blocks.0.";
+    sb.add_normal(bp + "adaLN_modulation.1.weight", {6 * D, D}, rng, 0.05f);
+    sb.add_filled(bp + "adaLN_modulation.1.bias", {6 * D}, 0.0f);
+    sb.add_normal(bp + "self_attn.q_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "self_attn.k_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "self_attn.v_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "self_attn.o_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_filled(bp + "self_attn.q_norm.weight", {HD}, 1.0f);
+    sb.add_filled(bp + "self_attn.k_norm.weight", {HD}, 1.0f);
+    sb.add_normal(bp + "cross_attn.q_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "cross_attn.k_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "cross_attn.v_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_normal(bp + "cross_attn.o_proj.weight", {D, D}, rng, 0.1f);
+    sb.add_filled(bp + "cross_attn.q_norm.weight", {HD}, 1.0f);
+    sb.add_filled(bp + "cross_attn.k_norm.weight", {HD}, 1.0f);
+    sb.add_normal(bp + "ffn.w_gate.weight", {FFN, D}, rng, 0.1f);
+    sb.add_normal(bp + "ffn.w_up.weight", {FFN, D}, rng, 0.1f);
+    sb.add_normal(bp + "ffn.w_down.weight", {D, FFN}, rng, 0.1f);
+
+    sb.add_normal("dit.final_layer.adaLN_modulation.1.weight", {2 * D, D}, rng, 0.05f);
+    sb.add_filled("dit.final_layer.adaLN_modulation.1.bias", {2 * D}, 0.0f);
+    sb.add_normal("dit.final_layer.linear.weight", {PatchDim, D}, rng, 0.1f);
+    sb.add_filled("dit.final_layer.linear.bias", {PatchDim}, 0.0f);
+
+    // CleanRoomVAE (vae.*, 4x downsample, mults [1,2,4] -> base=4, mid=16)
+    auto add_cr_res = [&](const std::string& p, int ci, int co) {
+        sb.add_filled(p + ".norm1.weight", {ci}, 1.0f);
+        sb.add_filled(p + ".norm1.bias", {ci}, 0.0f);
+        sb.add_normal(p + ".conv1.weight", {co, ci, 3, 3}, rng, 0.05f);
+        sb.add_filled(p + ".conv1.bias", {co}, 0.0f);
+        sb.add_filled(p + ".norm2.weight", {co}, 1.0f);
+        sb.add_filled(p + ".norm2.bias", {co}, 0.0f);
+        sb.add_normal(p + ".conv2.weight", {co, co, 3, 3}, rng, 0.05f);
+        sb.add_filled(p + ".conv2.bias", {co}, 0.0f);
+        if (ci != co) {
+            sb.add_normal(p + ".skip.weight", {co, ci, 1, 1}, rng, 0.1f);
+            sb.add_filled(p + ".skip.bias", {co}, 0.0f);
+        }
+    };
+    auto add_cr_mid = [&](const std::string& p, int ch) {
+        sb.add_filled(p + ".norm.weight", {ch}, 1.0f);
+        sb.add_filled(p + ".norm.bias", {ch}, 0.0f);
+        sb.add_normal(p + ".qkv.weight", {ch * 3, ch, 1, 1}, rng, 0.05f);
+        sb.add_filled(p + ".qkv.bias", {ch * 3}, 0.0f);
+        sb.add_normal(p + ".proj.weight", {ch, ch, 1, 1}, rng, 0.05f);
+        sb.add_filled(p + ".proj.bias", {ch}, 0.0f);
+    };
+    // Encoder (4x: mults 1, 2, 4)
+    sb.add_normal("vae.encoder.0.weight", {BaseCh, 3, 3, 3}, rng, 0.1f);
+    sb.add_filled("vae.encoder.0.bias", {BaseCh}, 0.0f);
+    int eidx = 1, ech = BaseCh;
+    for (int s = 0; s < 3; ++s) {
+        const int mult = (s == 0 ? 1 : (s == 1 ? 2 : 4));
+        const int och = BaseCh * mult;
+        add_cr_res("vae.encoder." + std::to_string(eidx++), ech, och);
+        ech = och;
+        add_cr_res("vae.encoder." + std::to_string(eidx++), ech, ech);
+        if (s < 2) {
+            sb.add_normal("vae.encoder." + std::to_string(eidx) + ".weight", {ech, ech, 3, 3}, rng, 0.05f);
+            sb.add_filled("vae.encoder." + std::to_string(eidx) + ".bias", {ech}, 0.0f);
+            ++eidx;
+        }
+    }
+    add_cr_res("vae.encoder." + std::to_string(eidx++), ech, ech);
+    add_cr_mid("vae.encoder." + std::to_string(eidx++), ech);
+    add_cr_res("vae.encoder." + std::to_string(eidx++), ech, ech);
+    sb.add_filled("vae.encoder." + std::to_string(eidx) + ".weight", {ech}, 1.0f);
+    sb.add_filled("vae.encoder." + std::to_string(eidx) + ".bias", {ech}, 0.0f);
+    sb.add_normal("vae.quant_conv.weight", {C * 2, ech, 1, 1}, rng, 0.1f);
+    sb.add_filled("vae.quant_conv.bias", {C * 2}, 0.0f);
+
+    // Decoder (4x: rev_mults 4, 2, 1)
+    int dch = BaseCh * 4;
+    sb.add_normal("vae.post_quant_conv.weight", {dch, C, 1, 1}, rng, 0.1f);
+    sb.add_filled("vae.post_quant_conv.bias", {dch}, 0.0f);
+    int didx = 0;
+    add_cr_res("vae.decoder." + std::to_string(didx++), dch, dch);
+    add_cr_mid("vae.decoder." + std::to_string(didx++), dch);
+    add_cr_res("vae.decoder." + std::to_string(didx++), dch, dch);
+    for (int s = 0; s < 3; ++s) {
+        const int mult = (s == 0 ? 4 : (s == 1 ? 2 : 1));
+        const int och = BaseCh * mult;
+        add_cr_res("vae.decoder." + std::to_string(didx++), dch, och);
+        dch = och;
+        add_cr_res("vae.decoder." + std::to_string(didx++), dch, dch);
+        if (s < 2) {
+            ++didx; // Upsample
+            sb.add_normal("vae.decoder." + std::to_string(didx) + ".weight", {dch, dch, 3, 3}, rng, 0.05f);
+            sb.add_filled("vae.decoder." + std::to_string(didx) + ".bias", {dch}, 0.0f);
+            ++didx;
+        }
+    }
+    sb.add_filled("vae.decoder." + std::to_string(didx) + ".weight", {dch}, 1.0f);
+    sb.add_filled("vae.decoder." + std::to_string(didx) + ".bias", {dch}, 0.0f);
+    didx += 2;
+    sb.add_normal("vae.decoder." + std::to_string(didx) + ".weight", {3, dch, 3, 3}, rng, 0.1f);
+    sb.add_filled("vae.decoder." + std::to_string(didx) + ".bias", {3}, 0.0f);
+
+    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_forge_bundle.safetensors";
+    sb.write_to(tmp);
+    {
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+        check(haven_diff::detect_model_family(*ar) == haven_diff::ModelFamily::DiffusionForgeDiT,
+              "Failed detecting HavenBundle as DiffusionForgeDiT");
+
+        auto te = haven_diff::CleanRoomTextEncoder::create_auto(*ar, *backend, nullptr, err);
+        auto dit = haven_diff::HavenDitDenoiser::create_auto(*ar, *backend, err);
+        auto vdec = haven_diff::CleanRoomVaeDecoder::create_auto(*ar, *backend, err);
+        auto venc = haven_diff::CleanRoomVaeEncoder::create_auto(*ar, *backend, err);
+        check(te && dit && vdec && venc, "Failed creating DiffusionForge HavenBundle stages");
+
+        haven_diff::DiffusionSession sess(std::move(te), std::move(dit), std::move(vdec), std::move(venc));
+        haven_diff::GenerationRequest req;
+        req.prompt = "red dragon";
+        req.width = 16; // 4x4 latent -> 2x2 patches
+        req.height = 16;
+        req.steps = 3;
+        req.cfg_scale = 2.0f;
+        req.sampler = haven_diff::SamplerKind::RectifiedFlow;
+
+        haven_diff::ImageRgb8 out_txt;
+        check(sess.generate(req, out_txt, err), err.c_str());
+        check(out_txt.valid() && out_txt.width == 16 && out_txt.height == 16, "HavenBundle txt2img size mismatch");
+
+        // Also test img2img with CleanRoomVaeEncoder + RectifiedFlowHeun
+        req.init_image = out_txt;
+        req.strength = 0.5f;
+        req.sampler = haven_diff::SamplerKind::RectifiedFlowHeun;
+        haven_diff::ImageRgb8 out_i2i;
+        check(sess.generate(req, out_i2i, err), err.c_str());
+        check(out_i2i.valid() && out_i2i.width == 16 && out_i2i.height == 16, "HavenBundle img2img Heun size mismatch");
+    }
+    std::filesystem::remove(tmp);
+}
+
+// ============================================================================
+// 21. T5 SentencePiece Protobuf/Viterbi Tokenizer & T5EncoderModel (RelBias + GeGLU)
+// ============================================================================
+void test_t5_sentencepiece_and_encoder() {
+    auto encode_varint = [](std::vector<uint8_t>& dst, uint64_t v) {
+        while (v >= 0x80u) { dst.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+        dst.push_back(static_cast<uint8_t>(v));
+    };
+    auto add_sp_msg = [&](std::vector<uint8_t>& buf, const std::string& piece, float score) {
+        std::vector<uint8_t> msg;
+        msg.push_back((1u << 3) | 2u);
+        encode_varint(msg, piece.size());
+        msg.insert(msg.end(), piece.begin(), piece.end());
+        msg.push_back((2u << 3) | 5u);
+        uint8_t fb[4];
+        std::memcpy(fb, &score, 4);
+        msg.insert(msg.end(), fb, fb + 4);
+
+        buf.push_back((1u << 3) | 2u);
+        encode_varint(buf, msg.size());
+        buf.insert(buf.end(), msg.begin(), msg.end());
+    };
+
+    std::vector<uint8_t> proto;
+    const std::string sp = "\xE2\x96\x81";
+    add_sp_msg(proto, "<pad>", 0.0f);
+    add_sp_msg(proto, "</s>", 0.0f);
+    add_sp_msg(proto, "<unk>", -10.0f);
+    add_sp_msg(proto, sp + "haven", -1.0f);
+    add_sp_msg(proto, sp + "forge", -1.2f);
+    add_sp_msg(proto, sp + "h", -5.0f);
+    add_sp_msg(proto, "aven", -4.0f);
+
+    auto tok = std::make_shared<haven_diff::T5SentencePieceTokenizer>();
+    std::string err;
+    check(tok->load_from_spiece_bytes(proto.data(), proto.size(), err), err.c_str());
+    check(tok->vocab_size() == 7, "T5 protobuf vocab size mismatch");
+
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> mask;
+    tok->encode("haven forge", 6, ids, mask);
+    check(ids.size() == 6 && ids[0] == 3 && ids[1] == 4 && ids[2] == 1 && ids[3] == 0,
+          "T5 Viterbi segmentation or EOS/PAD framing mismatch");
+    check(mask[0] == 1 && mask[1] == 1 && mask[2] == 1 && mask[3] == 0, "T5 attention mask mismatch");
+
+    haven_diff::DeterministicRng rng(2121);
+    constexpr int V = 16, D = 16, H = 2, DKV = 8, DFF = 32;
+    MiniSafetensorsBuilder sb;
+    sb.add_normal("shared.weight", {V, D}, rng, 0.1f);
+    sb.add_filled("encoder.block.0.layer.0.layer_norm.weight", {D}, 1.0f);
+    sb.add_normal("encoder.block.0.layer.0.SelfAttention.q.weight", {H * DKV, D}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.0.SelfAttention.k.weight", {H * DKV, D}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.0.SelfAttention.v.weight", {H * DKV, D}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.0.SelfAttention.o.weight", {D, H * DKV}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", {32, H}, rng, 0.1f);
+    sb.add_filled("encoder.block.0.layer.1.layer_norm.weight", {D}, 1.0f);
+    sb.add_normal("encoder.block.0.layer.1.DenseReluDense.wi_0.weight", {DFF, D}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.1.DenseReluDense.wi_1.weight", {DFF, D}, rng, 0.1f);
+    sb.add_normal("encoder.block.0.layer.1.DenseReluDense.wo.weight", {D, DFF}, rng, 0.1f);
+    sb.add_filled("encoder.final_layer_norm.weight", {D}, 1.0f);
+
+    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_t5.safetensors";
+    sb.write_to(tmp);
+    {
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+        auto be = haven_diff::create_cpu_backend();
+        auto t5 = haven_diff::T5EncoderModel::create_auto(*ar, *be, tok, err, 6);
+        check(t5 != nullptr, err.c_str());
+        haven_diff::Conditioning cond;
+        check(t5->encode("haven forge", cond, err), err.c_str());
+        check(cond.context.shape().dims == std::vector<int64_t>({6, D}), "T5 output shape mismatch");
+        for (int64_t i = 0; i < cond.context.shape().numel(); ++i) {
+            check(std::isfinite(cond.context.f32_data()[i]), "T5 output non-finite");
+        }
+    }
+    std::filesystem::remove(tmp);
+}
+
+// ============================================================================
+// 22. Flux MMDiT (Dual + Single Stream + 3-Axis RoPE + Guidance) & 16ch Flux VAE
+// ============================================================================
+void test_flux_mmdit_and_16ch_vae() {
+    haven_diff::DeterministicRng rng(2222);
+    auto backend = haven_diff::create_cpu_backend();
+
+    constexpr int C = 16, P = 2, IN_CH = C * P * P;
+    constexpr int D = 32, HD = 16, CTX = 16, VEC = 16, MLP = 64;
+
+    MiniSafetensorsBuilder sb;
+    sb.add_normal("img_in.weight", {D, IN_CH}, rng, 0.05f);
+    sb.add_filled("img_in.bias", {D}, 0.0f);
+    sb.add_normal("txt_in.weight", {D, CTX}, rng, 0.05f);
+    sb.add_filled("txt_in.bias", {D}, 0.0f);
+    sb.add_normal("time_in.in_layer.weight", {D, 256}, rng, 0.05f);
+    sb.add_filled("time_in.in_layer.bias", {D}, 0.0f);
+    sb.add_normal("time_in.out_layer.weight", {D, D}, rng, 0.05f);
+    sb.add_filled("time_in.out_layer.bias", {D}, 0.0f);
+    sb.add_normal("vector_in.in_layer.weight", {D, VEC}, rng, 0.05f);
+    sb.add_filled("vector_in.in_layer.bias", {D}, 0.0f);
+    sb.add_normal("vector_in.out_layer.weight", {D, D}, rng, 0.05f);
+    sb.add_filled("vector_in.out_layer.bias", {D}, 0.0f);
+    sb.add_normal("guidance_in.in_layer.weight", {D, 256}, rng, 0.05f);
+    sb.add_filled("guidance_in.in_layer.bias", {D}, 0.0f);
+    sb.add_normal("guidance_in.out_layer.weight", {D, D}, rng, 0.05f);
+    sb.add_filled("guidance_in.out_layer.bias", {D}, 0.0f);
+
+    const std::string db = "double_blocks.0.";
+    sb.add_normal(db + "img_mod.lin.weight", {6 * D, D}, rng, 0.05f);
+    sb.add_filled(db + "img_mod.lin.bias", {6 * D}, 0.0f);
+    sb.add_normal(db + "txt_mod.lin.weight", {6 * D, D}, rng, 0.05f);
+    sb.add_filled(db + "txt_mod.lin.bias", {6 * D}, 0.0f);
+    sb.add_normal(db + "img_attn.qkv.weight", {3 * D, D}, rng, 0.05f);
+    sb.add_filled(db + "img_attn.qkv.bias", {3 * D}, 0.0f);
+    sb.add_filled(db + "img_attn.norm.query_norm.scale", {HD}, 1.0f);
+    sb.add_filled(db + "img_attn.norm.key_norm.scale", {HD}, 1.0f);
+    sb.add_normal(db + "img_attn.proj.weight", {D, D}, rng, 0.05f);
+    sb.add_filled(db + "img_attn.proj.bias", {D}, 0.0f);
+    sb.add_normal(db + "txt_attn.qkv.weight", {3 * D, D}, rng, 0.05f);
+    sb.add_filled(db + "txt_attn.qkv.bias", {3 * D}, 0.0f);
+    sb.add_filled(db + "txt_attn.norm.query_norm.scale", {HD}, 1.0f);
+    sb.add_filled(db + "txt_attn.norm.key_norm.scale", {HD}, 1.0f);
+    sb.add_normal(db + "txt_attn.proj.weight", {D, D}, rng, 0.05f);
+    sb.add_filled(db + "txt_attn.proj.bias", {D}, 0.0f);
+    sb.add_normal(db + "img_mlp.0.weight", {MLP, D}, rng, 0.05f);
+    sb.add_filled(db + "img_mlp.0.bias", {MLP}, 0.0f);
+    sb.add_normal(db + "img_mlp.2.weight", {D, MLP}, rng, 0.05f);
+    sb.add_filled(db + "img_mlp.2.bias", {D}, 0.0f);
+    sb.add_normal(db + "txt_mlp.0.weight", {MLP, D}, rng, 0.05f);
+    sb.add_filled(db + "txt_mlp.0.bias", {MLP}, 0.0f);
+    sb.add_normal(db + "txt_mlp.2.weight", {D, MLP}, rng, 0.05f);
+    sb.add_filled(db + "txt_mlp.2.bias", {D}, 0.0f);
+
+    const std::string sbk = "single_blocks.0.";
+    sb.add_normal(sbk + "modulation.lin.weight", {3 * D, D}, rng, 0.05f);
+    sb.add_filled(sbk + "modulation.lin.bias", {3 * D}, 0.0f);
+    sb.add_normal(sbk + "linear1.weight", {3 * D + MLP, D}, rng, 0.05f);
+    sb.add_filled(sbk + "linear1.bias", {3 * D + MLP}, 0.0f);
+    sb.add_filled(sbk + "norm.query_norm.scale", {HD}, 1.0f);
+    sb.add_filled(sbk + "norm.key_norm.scale", {HD}, 1.0f);
+    sb.add_normal(sbk + "linear2.weight", {D, D + MLP}, rng, 0.05f);
+    sb.add_filled(sbk + "linear2.bias", {D}, 0.0f);
+
+    sb.add_normal("final_layer.adaLN_modulation.1.weight", {2 * D, D}, rng, 0.05f);
+    sb.add_filled("final_layer.adaLN_modulation.1.bias", {2 * D}, 0.0f);
+    sb.add_normal("final_layer.linear.weight", {IN_CH, D}, rng, 0.05f);
+    sb.add_filled("final_layer.linear.bias", {IN_CH}, 0.0f);
+
+    const auto tmp = std::filesystem::temp_directory_path() / "haven_diff_test_flux.safetensors";
+    sb.write_to(tmp);
+    {
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(tmp.string(), err);
+        check(ar != nullptr, err.c_str());
+        check(haven_diff::detect_model_family(*ar) == haven_diff::ModelFamily::FluxDiT, "Flux detection failed");
+
+        auto flux = haven_diff::FluxDitDenoiser::create_auto(*ar, *backend, err);
+        check(flux != nullptr && flux->latent_channels() == 16 && flux->config().guidance_embed, err.c_str());
+
+        haven_diff::TensorBuffer lat(haven_diff::DType::F32, {1, 16, 4, 4});
+        rng.fill_normal_f32(lat.f32_data(), static_cast<size_t>(lat.shape().numel()));
+
+        haven_diff::Conditioning cond;
+        cond.context = haven_diff::TensorBuffer(haven_diff::DType::F32, {6, CTX});
+        cond.pooled = haven_diff::TensorBuffer(haven_diff::DType::F32, {1, VEC});
+        cond.guidance = 3.5f;
+        rng.fill_normal_f32(cond.context.f32_data(), static_cast<size_t>(cond.context.shape().numel()));
+        rng.fill_normal_f32(cond.pooled.f32_data(), static_cast<size_t>(cond.pooled.shape().numel()));
+
+        haven_diff::TensorBuffer pred;
+        check(flux->predict(lat, 500.0, cond, pred, err), err.c_str());
+        check(pred.shape().dims == std::vector<int64_t>({1, 16, 4, 4}), "Flux output shape mismatch");
+        for (int64_t i = 0; i < pred.shape().numel(); ++i) {
+            check(std::isfinite(pred.f32_data()[i]), "Flux MMDiT produced non-finite velocity");
+        }
+    }
+    std::filesystem::remove(tmp);
+
+    // 22b. Verify 16-channel AutoencoderKlDecoder (Flux VAE with shift_factor=0.1159)
+    {
+        MiniSafetensorsBuilder vsb;
+        constexpr int CM = 16;
+        auto add_res = [&](const std::string& p, int ci, int co) {
+            vsb.add_filled(p + ".norm1.weight", {ci}, 1.0f);
+            vsb.add_filled(p + ".norm1.bias", {ci}, 0.0f);
+            vsb.add_normal(p + ".conv1.weight", {co, ci, 3, 3}, rng, 0.05f);
+            vsb.add_filled(p + ".conv1.bias", {co}, 0.0f);
+            vsb.add_filled(p + ".norm2.weight", {co}, 1.0f);
+            vsb.add_filled(p + ".norm2.bias", {co}, 0.0f);
+            vsb.add_normal(p + ".conv2.weight", {co, co, 3, 3}, rng, 0.05f);
+            vsb.add_filled(p + ".conv2.bias", {co}, 0.0f);
+        };
+        vsb.add_normal("decoder.conv_in.weight", {CM, 16, 3, 3}, rng, 0.05f);
+        vsb.add_filled("decoder.conv_in.bias", {CM}, 0.0f);
+        add_res("decoder.mid.block_1", CM, CM);
+        add_res("decoder.mid.block_2", CM, CM);
+        add_res("decoder.up.0.block.0", CM, CM);
+        vsb.add_filled("decoder.norm_out.weight", {CM}, 1.0f);
+        vsb.add_filled("decoder.norm_out.bias", {CM}, 0.0f);
+        vsb.add_normal("decoder.conv_out.weight", {3, CM, 3, 3}, rng, 0.1f);
+        vsb.add_filled("decoder.conv_out.bias", {3}, 0.0f);
+
+        const auto tmpv = std::filesystem::temp_directory_path() / "haven_diff_test_flux_vae16.safetensors";
+        vsb.write_to(tmpv);
+        {
+            std::string err;
+            auto ar = haven_diff::WeightArchive::open(tmpv.string(), err);
+            haven_diff::VaeDecodeOptions vo;
+            vo.scale_factor = 0.3611f;
+            vo.shift_factor = 0.1159f;
+            vo.tile_size = 0;
+            auto dec = haven_diff::AutoencoderKlDecoder::create_auto(*ar, *backend, err, vo);
+            check(dec != nullptr, err.c_str());
+            haven_diff::TensorBuffer lat16(haven_diff::DType::F32, {1, 16, 4, 4});
+            rng.fill_normal_f32(lat16.f32_data(), static_cast<size_t>(lat16.shape().numel()));
+            haven_diff::ImageRgb8 rgb;
+            check(dec->decode(lat16, rgb, err), err.c_str());
+            check(rgb.valid() && rgb.width == 4 && rgb.height == 4, "16ch Flux VAE decode failed");
+        }
+        std::filesystem::remove(tmpv);
+    }
+}
+
+// ============================================================================
+// 23. Golden Parity Metrics (PSNR/SSIM/Cosine) & Multi-LoRA Additive Parity
+// ============================================================================
+void test_golden_parity_and_multi_lora() {
+    haven_diff::ImageRgb8 a, b;
+    a.width = 32; a.height = 32;
+    a.pixels.resize(32 * 32 * 3);
+    for (size_t i = 0; i < a.pixels.size(); ++i) a.pixels[i] = static_cast<uint8_t>((i * 29u + 17u) & 0xFFu);
+    b = a;
+
+    const auto exact = haven_diff::compute_image_parity(a, b);
+    check(exact.valid && exact.mse < 1e-9 && exact.psnr_db > 99.0 && exact.ssim > 0.9999 && exact.cosine > 0.9999,
+          "Identical image golden parity check failed");
+
+    for (size_t i = 0; i < b.pixels.size(); i += 10) {
+        b.pixels[i] = static_cast<uint8_t>(std::min(255, static_cast<int>(b.pixels[i]) + 2));
+    }
+    const auto pert = haven_diff::compute_image_parity(a, b);
+    check(pert.valid && pert.psnr_db > 40.0 && pert.ssim > 0.99 && pert.cosine > 0.999 && pert.max_abs_diff == 2,
+          "Perturbed image golden parity bounds mismatch");
+
+    haven_diff::DeterministicRng rng(2323);
+    constexpr int M = 4, N = 12, K = 8, R = 2;
+    MiniSafetensorsBuilder base_sb, l1_sb, l2_sb;
+    base_sb.add_normal("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn1.to_q.weight", {N, K}, rng, 0.2f);
+    l1_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_down.weight", {R, K}, rng, 0.2f);
+    l1_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_up.weight", {N, R}, rng, 0.2f);
+    l2_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_down.weight", {R, K}, rng, 0.2f);
+    l2_sb.add_normal("lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_up.weight", {N, R}, rng, 0.2f);
+
+    const auto p_base = std::filesystem::temp_directory_path() / "haven_diff_test_mlora_base.safetensors";
+    const auto p_l1   = std::filesystem::temp_directory_path() / "haven_diff_test_mlora_1.safetensors";
+    const auto p_l2   = std::filesystem::temp_directory_path() / "haven_diff_test_mlora_2.safetensors";
+    base_sb.write_to(p_base); l1_sb.write_to(p_l1); l2_sb.write_to(p_l2);
+    {
+        std::string err;
+        auto ar = haven_diff::WeightArchive::open(p_base.string(), err);
+        haven_diff::LoraStack stack;
+        check(stack.add_lora(p_l1.string(), 0.6f, *ar, err), err.c_str());
+        check(stack.add_lora(p_l2.string(), 0.4f, *ar, err), err.c_str());
+        check(stack.adapter_count() == 2 && stack.total_delta_count() == 2, "Multi-LoRA count mismatch");
+
+        auto cpu = haven_diff::create_cpu_backend();
+        haven_diff::LoraOverlayBackend ov(*cpu, stack);
+        auto wtv = ar->find_tensor("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn1.to_q.weight");
+        std::vector<float> X(M * K), Y(M * N), Y_ref(M * N);
+        rng.fill_normal_f32(X.data(), X.size());
+        check(ov.linear(X.data(), *wtv, nullptr, Y.data(), M), "Multi-LoRA linear failed");
+
+        std::vector<float> W = base_sb.recs[0].data;
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) {
+                float d1 = 0.0f, d2 = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    d1 += l1_sb.recs[1].data[n * R + r] * l1_sb.recs[0].data[r * K + k];
+                    d2 += l2_sb.recs[1].data[n * R + r] * l2_sb.recs[0].data[r * K + k];
+                }
+                W[n * K + k] += 0.6f * d1 + 0.4f * d2;
+            }
+        }
+        haven_diff::compute::matmul_f32(X.data(), W.data(), Y_ref.data(), M, N, K, true);
+        for (size_t i = 0; i < Y.size(); ++i) {
+            check(near(Y[i], Y_ref[i], 1e-4f), "Multi-LoRA additive parity diverged");
+        }
+    }
+    std::filesystem::remove(p_base); std::filesystem::remove(p_l1); std::filesystem::remove(p_l2);
+}
+
 } // namespace
 
 int main() {
@@ -1841,7 +2342,11 @@ int main() {
         test_autocap_and_regional_predictor();
         test_image_io_mitchell_dehalo_and_esrgan();
         test_vae_encoder_img2img_and_inpaint();
-        std::cout << "ALL 19 CLEAN-ROOM HAVEN-DIFFUSION PHASE 0-4 TESTS PASSED (AVX2="
+        test_diffusion_forge_haven_bundle();
+        test_t5_sentencepiece_and_encoder();
+        test_flux_mmdit_and_16ch_vae();
+        test_golden_parity_and_multi_lora();
+        std::cout << "ALL 23 CLEAN-ROOM HAVEN-DIFFUSION FULL-ROADMAP TESTS PASSED (AVX2="
                   << (haven_diff::compute::has_avx2_runtime() ? "ON" : "OFF") << ")\n";
         return 0;
     } catch (const std::exception& ex) {

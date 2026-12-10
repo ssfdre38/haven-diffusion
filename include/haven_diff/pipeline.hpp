@@ -48,6 +48,7 @@ struct GenerationRequest {
     int steps = 20;
     float cfg_scale = 5.5f;
     float flow_shift = 3.0f;
+    float guidance = 3.5f; // Flux-dev distilled guidance embedder scale
     uint64_t seed = 42;
     SamplerKind sampler = SamplerKind::Euler;
     ImageRgb8 init_image;  // Optional: enables img2img when valid()
@@ -59,6 +60,8 @@ struct GenerationRequest {
 struct Conditioning {
     TensorBuffer context;
     TensorBuffer pooled;
+    std::vector<uint8_t> attention_mask; // Optional per-token mask (1=valid, 0=pad) for T5 / CleanRoomTextEncoder
+    float guidance = 3.5f;               // Optional Flux-dev guidance scale
 };
 
 class ITextEncoder {

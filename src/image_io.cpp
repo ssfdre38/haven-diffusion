@@ -1047,4 +1047,80 @@ bool EsrganUpscaler::upscale(const ImageRgb8& input,
     return true;
 }
 
+// ============================================================================
+// Golden Parity Harness Metrics (MSE, PSNR dB, Windowed 8x8 SSIM, Cosine)
+// ============================================================================
+
+ImageParityMetrics compute_image_parity(const ImageRgb8& a, const ImageRgb8& b) noexcept {
+    ImageParityMetrics m{};
+    if (!a.valid() || !b.valid() || a.width != b.width || a.height != b.height) {
+        return m;
+    }
+    m.valid = true;
+
+    const size_t n = a.pixels.size();
+    double sum_sq_err = 0.0;
+    double dot = 0.0, norm_a = 0.0, norm_b = 0.0;
+    int max_d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double va = static_cast<double>(a.pixels[i]);
+        const double vb = static_cast<double>(b.pixels[i]);
+        const double diff = va - vb;
+        sum_sq_err += diff * diff;
+        dot += va * vb;
+        norm_a += va * va;
+        norm_b += vb * vb;
+        const int ad = std::abs(static_cast<int>(a.pixels[i]) - static_cast<int>(b.pixels[i]));
+        if (ad > max_d) max_d = ad;
+    }
+    m.mse = sum_sq_err / static_cast<double>(std::max<size_t>(1, n));
+    m.psnr_db = (m.mse <= 1e-12) ? 99.99 : (10.0 * std::log10((255.0 * 255.0) / m.mse));
+    m.cosine = (norm_a > 1e-12 && norm_b > 1e-12) ? (dot / (std::sqrt(norm_a) * std::sqrt(norm_b))) : 1.0;
+    m.max_abs_diff = max_d;
+
+    // Windowed 8x8 luminance SSIM (standard C1=(0.01*255)^2, C2=(0.03*255)^2)
+    constexpr double C1 = 6.5025;
+    constexpr double C2 = 58.5225;
+    const int w = a.width;
+    const int h = a.height;
+    const int step = (w >= 16 && h >= 16) ? 8 : std::max(1, std::min(w, h));
+    double ssim_sum = 0.0;
+    int ssim_cnt = 0;
+    for (int y0 = 0; y0 + step <= h; y0 += step) {
+        for (int x0 = 0; x0 + step <= w; x0 += step) {
+            double ma = 0.0, mb = 0.0;
+            const int cnt = step * step;
+            for (int y = y0; y < y0 + step; ++y) {
+                for (int x = x0; x < x0 + step; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * w + x) * 3u;
+                    ma += 0.299 * a.pixels[i] + 0.587 * a.pixels[i + 1] + 0.114 * a.pixels[i + 2];
+                    mb += 0.299 * b.pixels[i] + 0.587 * b.pixels[i + 1] + 0.114 * b.pixels[i + 2];
+                }
+            }
+            ma /= cnt;
+            mb /= cnt;
+            double va = 0.0, vb = 0.0, cov = 0.0;
+            for (int y = y0; y < y0 + step; ++y) {
+                for (int x = x0; x < x0 + step; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * w + x) * 3u;
+                    const double la = (0.299 * a.pixels[i] + 0.587 * a.pixels[i + 1] + 0.114 * a.pixels[i + 2]) - ma;
+                    const double lb = (0.299 * b.pixels[i] + 0.587 * b.pixels[i + 1] + 0.114 * b.pixels[i + 2]) - mb;
+                    va += la * la;
+                    vb += lb * lb;
+                    cov += la * lb;
+                }
+            }
+            va /= cnt;
+            vb /= cnt;
+            cov /= cnt;
+            const double num = (2.0 * ma * mb + C1) * (2.0 * cov + C2);
+            const double den = (ma * ma + mb * mb + C1) * (va + vb + C2);
+            ssim_sum += (den > 1e-12) ? (num / den) : 1.0;
+            ++ssim_cnt;
+        }
+    }
+    m.ssim = (ssim_cnt > 0) ? (ssim_sum / static_cast<double>(ssim_cnt)) : 1.0;
+    return m;
+}
+
 } // namespace haven_diff

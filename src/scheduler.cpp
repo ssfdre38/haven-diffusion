@@ -110,11 +110,16 @@ struct NormalStream {
 
 } // namespace
 
+float NoiseScheduler::compute_resolution_flow_shift(int num_tokens) noexcept {
+    const double n = std::max(256.0, static_cast<double>(num_tokens));
+    return static_cast<float>(std::clamp(std::sqrt(n / 256.0), 1.0, 4.0));
+}
+
 NoiseScheduler::NoiseScheduler(SamplerKind kind, int steps, float flow_shift) : kind_(kind) {
     const int n_steps = std::max(1, steps);
     schedule_.resize(static_cast<size_t>(n_steps));
 
-    if (kind == SamplerKind::RectifiedFlow) {
+    if (kind == SamplerKind::RectifiedFlow || kind == SamplerKind::RectifiedFlowHeun) {
         const double shift = std::max(1.0f, flow_shift);
         for (int i = 0; i < n_steps; ++i) {
             const double t_raw = 1.0 - static_cast<double>(i) / static_cast<double>(n_steps);
@@ -237,7 +242,7 @@ void NoiseScheduler::step(int step_index,
     const float sigma = static_cast<float>(st.sigma);
     const float sigma_next = static_cast<float>(st.sigma_next);
 
-    if (kind_ == SamplerKind::RectifiedFlow) {
+    if (kind_ == SamplerKind::RectifiedFlow || kind_ == SamplerKind::RectifiedFlowHeun) {
         const float dt = sigma_next - sigma;
         for (size_t i = 0; i < count; ++i) {
             latent[i] += dt * model_output[i];

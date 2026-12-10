@@ -29,6 +29,18 @@ ImageRgb8 resize_mitchell_rgb8(const ImageRgb8& src, int dst_width, int dst_heig
 // Anti-overshoot de-halo post-filter (local 3x3 min/max clamped edge refinement)
 void apply_dehalo_rgb8(ImageRgb8& img, float strength = 0.25f, float overshoot_limit = 6.0f) noexcept;
 
+/// Golden Parity metrics between two equal-dimension RGB8 images (PSNR, SSIM, cosine, MSE).
+struct ImageParityMetrics {
+    bool valid = false;
+    double mse = 0.0;
+    double psnr_db = 0.0;
+    double ssim = 0.0;
+    double cosine = 0.0;
+    int max_abs_diff = 0;
+};
+
+ImageParityMetrics compute_image_parity(const ImageRgb8& a, const ImageRgb8& b) noexcept;
+
 /// Clean-room tiled RRDBNet ESRGAN (x2 / x4) upscaler for Safetensors/GGUF weights
 /// with feathered overlap blending, optional Mitchell target resize, and anti-overshoot de-halo.
 class EsrganUpscaler {

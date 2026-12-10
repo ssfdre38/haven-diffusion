@@ -11,9 +11,10 @@
 namespace haven_diff {
 
 struct VaeDecodeOptions {
-    float scale_factor = 0.13025f; // SDXL default (use 0.18215f for SD1.5)
+    float scale_factor = 0.13025f; // SDXL default (0.18215 for SD1.5, 0.3611 for Flux 16ch)
     int tile_size = 64;            // Latent tile size (64 -> 512px RGB); 0 = untiled full-frame
     int tile_overlap = 8;          // Latent overlap (8 -> 64px smooth feathered blend)
+    float shift_factor = 0.0f;     // Latent shift (0.0 for SD1.5/SDXL, 0.1159 for Flux 16ch)
 };
 
 /// Clean-room Tiny AutoEncoder for Stable Diffusion (TAESD) fast 8x latent decoder.
@@ -77,6 +78,7 @@ public:
 
 private:
     bool decode_tile_f32(const float* lat_tile,
+                         int lat_c,
                          int th,
                          int tw,
                          float* rgb_tile_out,
@@ -111,12 +113,14 @@ public:
     AutoencoderKlEncoder(const WeightArchive& archive,
                          IDiffBackend& backend,
                          std::string prefix = "",
-                         float scale_factor = 0.13025f);
+                         float scale_factor = 0.13025f,
+                         float shift_factor = 0.0f);
 
     static std::unique_ptr<AutoencoderKlEncoder> create_auto(const WeightArchive& archive,
                                                              IDiffBackend& backend,
                                                              std::string& error,
-                                                             float scale_factor = 0.13025f);
+                                                             float scale_factor = 0.13025f,
+                                                             float shift_factor = 0.0f);
 
     bool encode(const ImageRgb8& image,
                 TensorBuffer& out_latent,
@@ -143,6 +147,7 @@ private:
     IDiffBackend* backend_;
     std::string prefix_;
     float scale_factor_ = 0.13025f;
+    float shift_factor_ = 0.0f;
     ScratchArena arena_;
 };
 

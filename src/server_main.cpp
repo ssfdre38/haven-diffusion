@@ -1,12 +1,15 @@
 #include "haven_diff/backend.hpp"
 #include "haven_diff/clip.hpp"
 #include "haven_diff/compute.hpp"
+#include "haven_diff/diffusion_forge.hpp"
+#include "haven_diff/flux.hpp"
 #include "haven_diff/haven_features.hpp"
 #include "haven_diff/haven_memory.hpp"
 #include "haven_diff/image_io.hpp"
 #include "haven_diff/lora.hpp"
 #include "haven_diff/pipeline.hpp"
 #include "haven_diff/scheduler.hpp"
+#include "haven_diff/t5.hpp"
 #include "haven_diff/tokenizer.hpp"
 #include "haven_diff/unet.hpp"
 #include "haven_diff/vae.hpp"
@@ -339,18 +342,24 @@ std::string auto_find_clip_merges() {
     return {};
 }
 
-haven_diff::SamplerKind parse_sampler_or_auto(const std::string& s, const std::string& model_name) {
+haven_diff::SamplerKind parse_sampler_or_auto(const std::string& s,
+                                              const std::string& model_name,
+                                              haven_diff::ModelFamily fam = haven_diff::ModelFamily::Unknown) {
     const std::string lo = to_lower(s);
     if (lo == "lcm") return haven_diff::SamplerKind::Lcm;
     if (lo == "euler_a" || lo == "euler-a" || lo == "euler_ancestral") return haven_diff::SamplerKind::EulerAncestral;
     if (lo == "dpmpp2m" || lo == "dpm++2m" || lo == "dpmpp_2m" || lo == "karras") return haven_diff::SamplerKind::Dpmpp2mKarras;
     if (lo == "euler_trailing" || lo == "trailing" || lo == "sgm_uniform" || lo == "lightning") return haven_diff::SamplerKind::EulerTrailing;
     if (lo == "euler") return haven_diff::SamplerKind::Euler;
+    if (lo == "flow_heun" || lo == "heun" || lo == "rectified_flow_heun") return haven_diff::SamplerKind::RectifiedFlowHeun;
     if (lo == "flow" || lo == "rectified_flow") return haven_diff::SamplerKind::RectifiedFlow;
 
+    if (fam == haven_diff::ModelFamily::DiffusionForgeDiT || fam == haven_diff::ModelFamily::FluxDiT) {
+        return haven_diff::SamplerKind::RectifiedFlow;
+    }
     const std::string lm = to_lower(model_name);
     if (lm.find("lcm") != std::string::npos) return haven_diff::SamplerKind::Lcm;
-    if (lm.find("lightning") != std::string::npos || lm.find("turbo") != std::string::npos) {
+    if (lm.find("lightning") != std::string::npos || lm.find("turbo") != std::string::npos || lm.find("sdxs") != std::string::npos) {
         return haven_diff::SamplerKind::EulerTrailing;
     }
     return haven_diff::SamplerKind::Dpmpp2mKarras;
@@ -364,6 +373,7 @@ const char* sampler_label(haven_diff::SamplerKind k) noexcept {
         case haven_diff::SamplerKind::EulerTrailing: return "euler_trailing";
         case haven_diff::SamplerKind::Lcm: return "lcm";
         case haven_diff::SamplerKind::RectifiedFlow: return "rectified_flow";
+        case haven_diff::SamplerKind::RectifiedFlowHeun: return "rectified_flow_heun";
     }
     return "euler";
 }
@@ -386,6 +396,11 @@ struct ServerConfig {
     int port = 1234;
     std::string model_path;
     std::string vae_path;
+    std::string sdxl_vae_path;
+    std::string flux_vae_path;
+    std::string t5_path;
+    std::string clip_path;
+    std::string spiece_path;
     std::string bpe_path;
     std::string models_dir;
     std::string loras_dir;
@@ -451,6 +466,29 @@ public:
         if (!cfg_.vae_path.empty()) {
             ext_vae_archive_ = haven_diff::WeightArchive::open(cfg_.vae_path, error);
             if (!ext_vae_archive_) return false;
+        }
+        if (!cfg_.sdxl_vae_path.empty()) {
+            sdxl_vae_archive_ = haven_diff::WeightArchive::open(cfg_.sdxl_vae_path, error);
+            if (!sdxl_vae_archive_) return false;
+        }
+        if (!cfg_.flux_vae_path.empty()) {
+            flux_vae_archive_ = haven_diff::WeightArchive::open(cfg_.flux_vae_path, error);
+            if (!flux_vae_archive_) return false;
+        }
+        if (!cfg_.t5_path.empty()) {
+            t5_archive_ = haven_diff::WeightArchive::open(cfg_.t5_path, error);
+            if (!t5_archive_) return false;
+        }
+        if (!cfg_.clip_path.empty()) {
+            clip_archive_ = haven_diff::WeightArchive::open(cfg_.clip_path, error);
+            if (!clip_archive_) return false;
+        }
+        spiece_tokenizer_ = std::make_shared<haven_diff::T5SentencePieceTokenizer>();
+        if (!cfg_.spiece_path.empty()) {
+            const bool ok_sp = ends_with_ci(cfg_.spiece_path, ".json")
+                ? spiece_tokenizer_->load_from_tokenizer_json(cfg_.spiece_path, error)
+                : spiece_tokenizer_->load_from_spiece_model(cfg_.spiece_path, error);
+            if (!ok_sp) return false;
         }
 
         if (!cfg_.model_path.empty()) {
@@ -577,7 +615,7 @@ public:
     std::string build_health_json() const {
         std::lock_guard<std::mutex> lk(state_mtx_);
         std::ostringstream os;
-        os << "{\"status\":\"ok\",\"engine\":\"haven-diffusion\",\"version\":\"0.6.0\","
+        os << "{\"status\":\"ok\",\"engine\":\"haven-diffusion\",\"version\":\"0.7.0\","
            << "\"model_loaded\":" << (model_loaded_ ? "true" : "false") << ","
            << "\"busy\":" << (busy_ ? "true" : "false") << "}";
         return os.str();
@@ -588,7 +626,7 @@ public:
         const double uptime = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time_).count();
         std::ostringstream os;
         os << std::fixed << std::setprecision(2)
-           << "{\"engine\":\"haven-diffusion\",\"version\":\"0.6.0\","
+           << "{\"engine\":\"haven-diffusion\",\"version\":\"0.7.0\","
            << "\"backend\":\"" << json_escape(backend_->name()) << "\","
            << "\"avx2\":" << (haven_diff::compute::has_avx2_runtime() ? "true" : "false") << ","
            << "\"model_loaded\":" << (model_loaded_ ? "true" : "false") << ","
@@ -627,11 +665,15 @@ public:
                           lp.find(" and ") != std::string::npos ||
                           lp.find("duo") != std::string::npos);
 
-        const auto rec_sampler = parse_sampler_or_auto("auto", mname);
+        const auto rec_sampler = parse_sampler_or_auto("auto", mname, fam);
         int rec_steps = 20;
         double rec_cfg = 6.5;
         if (rec_sampler == haven_diff::SamplerKind::Lcm) { rec_steps = 6; rec_cfg = 1.5; }
         else if (rec_sampler == haven_diff::SamplerKind::EulerTrailing) { rec_steps = 4; rec_cfg = 1.5; }
+        else if (rec_sampler == haven_diff::SamplerKind::RectifiedFlow || rec_sampler == haven_diff::SamplerKind::RectifiedFlowHeun) {
+            rec_steps = (fam == haven_diff::ModelFamily::FluxDiT) ? 20 : 24;
+            rec_cfg = (fam == haven_diff::ModelFamily::FluxDiT) ? 1.0 : 4.5;
+        }
 
         std::vector<haven_diff::HmbSearchHit> hits;
         {
@@ -755,53 +797,125 @@ public:
             was_capped = plan.was_capped;
         }
 
-        const auto sampler = parse_sampler_or_auto(body.str("sampler", "auto"), active_model_name_);
+        const auto sampler = parse_sampler_or_auto(body.str("sampler", "auto"), active_model_name_, active_family_);
         const int default_steps = (sampler == haven_diff::SamplerKind::EulerTrailing) ? 4
                                 : (sampler == haven_diff::SamplerKind::Lcm ? 6 : 16);
-        const float default_cfg = (sampler == haven_diff::SamplerKind::EulerTrailing || sampler == haven_diff::SamplerKind::Lcm) ? 1.5f : 6.0f;
+        const float default_cfg = (sampler == haven_diff::SamplerKind::EulerTrailing || sampler == haven_diff::SamplerKind::Lcm) ? 1.5f
+                                : (active_family_ == haven_diff::ModelFamily::FluxDiT ? 1.0f : 6.0f);
 
         const int steps = std::clamp(body.integer("steps", default_steps), 1, 80);
         const float cfg = std::clamp(static_cast<float>(body.num("cfg_scale", default_cfg)), 1.0f, 20.0f);
+        const float guidance = std::clamp(static_cast<float>(body.num("guidance", 3.5)), 1.0f, 15.0f);
+        const float flow_shift = std::clamp(static_cast<float>(body.num("flow_shift", 3.0)), 1.0f, 6.0f);
         const uint64_t seed = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(body.num("seed", 42.0))));
         const std::string neg = body.str("negative_prompt");
         const float strength = std::clamp(static_cast<float>(body.num("strength", 0.75)), 0.05f, 1.0f);
 
-        // Optional Live Non-Destructive LoRA overlay
+        // Optional Live Non-Destructive Multi-LoRA Stack (supports both loras:[{name,strength}] and legacy lora:"...")
         haven_diff::LoraStack lora_stack;
         std::unique_ptr<haven_diff::LoraOverlayBackend> lora_backend;
         haven_diff::IDiffBackend* active_be = backend_.get();
-        const std::string lora_name = body.str("lora");
-        const float lora_str = static_cast<float>(body.num("lora_strength", 0.8));
-        if (!lora_name.empty() && std::fabs(lora_str) > 1e-4f) {
-            const auto loras = scan_loras();
-            auto lit = loras.find(lora_name);
-            if (lit == loras.end()) {
-                http_status = 404;
-                return "{\"error\":\"LoRA not found: " + json_escape(lora_name) + "\"}";
+        std::vector<std::pair<std::string, float>> req_loras;
+        if (const auto* larr = body.get("loras"); larr && larr->is_array()) {
+            for (const auto& lv : larr->arr) {
+                if (!lv.is_object()) continue;
+                const std::string ln = lv.str("name");
+                const float ls = static_cast<float>(lv.num("strength", 0.8));
+                if (!ln.empty() && std::fabs(ls) > 1e-4f) req_loras.emplace_back(ln, ls);
             }
-            if (!lora_stack.add_lora(lit->second, lora_str, *active_archive_, err)) {
-                http_status = 500;
-                return "{\"error\":\"" + json_escape(err) + "\"}";
+        }
+        const std::string single_lora = body.str("lora");
+        const float single_str = static_cast<float>(body.num("lora_strength", 0.8));
+        if (!single_lora.empty() && std::fabs(single_str) > 1e-4f) {
+            req_loras.emplace_back(single_lora, single_str);
+        }
+        if (!req_loras.empty()) {
+            const auto avail_loras = scan_loras();
+            for (const auto& [ln, ls] : req_loras) {
+                auto lit = avail_loras.find(ln);
+                if (lit == avail_loras.end()) {
+                    http_status = 404;
+                    return "{\"error\":\"LoRA not found: " + json_escape(ln) + "\"}";
+                }
+                if (!lora_stack.add_lora(lit->second, ls, *active_archive_, err)) {
+                    http_status = 500;
+                    return "{\"error\":\"" + json_escape(err) + "\"}";
+                }
             }
             lora_backend = std::make_unique<haven_diff::LoraOverlayBackend>(*backend_, lora_stack);
             active_be = lora_backend.get();
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        publish_progress("encoding", 0, steps, 0.0, 0.0, "Encoding CLIP conditioning...");
+        publish_progress("encoding", 0, steps, 0.0, 0.0, "Encoding prompt conditioning...");
 
-        auto text_enc = haven_diff::ClipConditioningEncoder::create_from_archive(*active_archive_, *active_be, tokenizer_, err);
-        if (!text_enc) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+        std::unique_ptr<haven_diff::ITextEncoder> text_enc;
+        std::unique_ptr<haven_diff::IDenoiser> denoiser;
+        std::unique_ptr<haven_diff::IVaeDecoder> vae_dec;
+        std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
+        const bool want_img2img = !body.str("init_image_b64").empty();
 
-        auto denoiser = haven_diff::UnetDenoiser::create_auto(*active_archive_, *active_be, err);
-        if (!denoiser) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+        if (active_family_ == haven_diff::ModelFamily::DiffusionForgeDiT) {
+            text_enc = haven_diff::CleanRoomTextEncoder::create_auto(*active_archive_, *active_be, nullptr, err);
+            if (!text_enc) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            denoiser = haven_diff::HavenDitDenoiser::create_auto(*active_archive_, *active_be, err);
+            if (!denoiser) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            vae_dec = haven_diff::CleanRoomVaeDecoder::create_auto(*active_archive_, *backend_, err);
+            if (!vae_dec) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            if (want_img2img) {
+                vae_enc = haven_diff::CleanRoomVaeEncoder::create_auto(*active_archive_, *backend_, err);
+                if (!vae_enc) { http_status = 500; return "{\"error\":\"CleanRoomVAE encoder unavailable\"}"; }
+            }
+        } else if (active_family_ == haven_diff::ModelFamily::FluxDiT) {
+            denoiser = haven_diff::FluxDitDenoiser::create_auto(*active_archive_, *active_be, err);
+            if (!denoiser) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            const haven_diff::WeightArchive& t5_src = t5_archive_ ? *t5_archive_ : *active_archive_;
+            auto t5 = haven_diff::T5EncoderModel::create_auto(t5_src, *active_be, spiece_tokenizer_, err, 256);
+            if (!t5) { http_status = 500; return "{\"error\":\"Flux requires --t5 encoder: " + json_escape(err) + "\"}"; }
+            std::unique_ptr<haven_diff::ITextEncoder> clip_l;
+            if (clip_archive_) {
+                clip_l = haven_diff::ClipConditioningEncoder::create_from_archive(*clip_archive_, *active_be, tokenizer_, err);
+            }
+            text_enc = std::make_unique<haven_diff::FluxConditioningEncoder>(std::move(clip_l), std::move(t5));
+            const haven_diff::WeightArchive& fvae_src = flux_vae_archive_ ? *flux_vae_archive_
+                                                      : (ext_vae_archive_ ? *ext_vae_archive_ : *active_archive_);
+            haven_diff::VaeDecodeOptions vopts;
+            vopts.scale_factor = 0.3611f;
+            vopts.shift_factor = 0.1159f;
+            vopts.tile_size = cfg_.vae_tile;
+            vae_dec = haven_diff::AutoencoderKlDecoder::create_auto(fvae_src, *backend_, err, vopts);
+            if (!vae_dec) { http_status = 500; return "{\"error\":\"Flux requires --flux-vae: " + json_escape(err) + "\"}"; }
+            if (want_img2img) {
+                vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(fvae_src, *backend_, err, vopts.scale_factor, vopts.shift_factor);
+                if (!vae_enc) { http_status = 500; return "{\"error\":\"Flux VAE encoder unavailable\"}"; }
+            }
+        } else {
+            text_enc = haven_diff::ClipConditioningEncoder::create_from_archive(*active_archive_, *active_be, tokenizer_, err);
+            if (!text_enc) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            denoiser = haven_diff::UnetDenoiser::create_auto(*active_archive_, *active_be, err);
+            if (!denoiser) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
 
-        haven_diff::VaeDecodeOptions vopts;
-        vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
-        vopts.tile_size = cfg_.vae_tile;
-        const haven_diff::WeightArchive& vae_src = ext_vae_archive_ ? *ext_vae_archive_ : *active_archive_;
-        auto vae_dec = haven_diff::AutoencoderKlDecoder::create_auto(vae_src, *backend_, err, vopts);
-        if (!vae_dec) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            haven_diff::VaeDecodeOptions vopts;
+            vopts.scale_factor = (denoiser->family() == haven_diff::ModelFamily::Sdxl) ? 0.13025f : 0.18215f;
+            vopts.tile_size = cfg_.vae_tile;
+            // Smart family-aware VAE hot-swap: prefer --sdxl-vae for SDXL, embedded VAE for SD1.5 unless --vae set
+            const haven_diff::WeightArchive* vae_src = active_archive_.get();
+            if (denoiser->family() == haven_diff::ModelFamily::Sdxl && sdxl_vae_archive_) {
+                vae_src = sdxl_vae_archive_.get();
+            } else if (ext_vae_archive_) {
+                vae_src = ext_vae_archive_.get();
+            }
+            vae_dec = haven_diff::AutoencoderKlDecoder::create_auto(*vae_src, *backend_, err, vopts);
+            if (!vae_dec && vae_src != active_archive_.get()) {
+                vae_dec = haven_diff::AutoencoderKlDecoder::create_auto(*active_archive_, *backend_, err, vopts);
+                vae_src = active_archive_.get();
+            }
+            if (!vae_dec) { http_status = 500; return "{\"error\":\"" + json_escape(err) + "\"}"; }
+            if (want_img2img) {
+                vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(*vae_src, *backend_, err, vopts.scale_factor);
+                if (!vae_enc) { http_status = 500; return "{\"error\":\"VAE encoder unavailable for img2img\"}"; }
+            }
+        }
 
         haven_diff::GenerationRequest req;
         req.prompt = prompt;
@@ -810,6 +924,8 @@ public:
         req.height = height;
         req.steps = steps;
         req.cfg_scale = cfg;
+        req.guidance = guidance;
+        req.flow_shift = flow_shift;
         req.strength = strength;
         req.seed = seed;
         req.sampler = sampler;
@@ -820,7 +936,6 @@ public:
             return g_running.load();
         };
 
-        std::unique_ptr<haven_diff::IVaeEncoder> vae_enc;
         const std::string init_b64 = body.str("init_image_b64");
         if (!init_b64.empty()) {
             std::vector<uint8_t> raw_png;
@@ -837,11 +952,6 @@ public:
                     http_status = 400;
                     return "{\"error\":\"Invalid mask_b64 PNG: " + json_escape(err) + "\"}";
                 }
-            }
-            vae_enc = haven_diff::AutoencoderKlEncoder::create_auto(vae_src, *backend_, err, vopts.scale_factor);
-            if (!vae_enc) {
-                http_status = 500;
-                return "{\"error\":\"VAE encoder unavailable for img2img: " + json_escape(err) + "\"}";
             }
         }
 
@@ -901,6 +1011,8 @@ public:
         os << "{\"created\":" << created << ","
            << "\"model\":\"" << json_escape(active_model_name_) << "\","
            << "\"family\":\"" << haven_diff::model_family_name(active_family_) << "\","
+           << "\"loras_applied\":" << lora_stack.adapter_count() << ","
+           << "\"lora_deltas\":" << lora_stack.total_delta_count() << ","
            << "\"width\":" << out_img.width << ","
            << "\"height\":" << out_img.height << ","
            << "\"sampler\":\"" << sampler_label(sampler) << "\","
@@ -973,6 +1085,35 @@ public:
         return os.str();
     }
 
+    std::string handle_parity(const JsonValue& body, int& http_status) const {
+        const std::string a_b64 = body.str("image_a_b64");
+        const std::string b_b64 = body.str("image_b_b64");
+        if (a_b64.empty() || b_b64.empty()) {
+            http_status = 400;
+            return "{\"error\":\"Missing image_a_b64 or image_b_b64\"}";
+        }
+        std::vector<uint8_t> raw_a, raw_b;
+        haven_diff::ImageRgb8 img_a, img_b;
+        std::string err;
+        if (!haven_diff::base64_decode(a_b64, raw_a) || !haven_diff::decode_png_memory(raw_a.data(), raw_a.size(), img_a, err) ||
+            !haven_diff::base64_decode(b_b64, raw_b) || !haven_diff::decode_png_memory(raw_b.data(), raw_b.size(), img_b, err)) {
+            http_status = 400;
+            return "{\"error\":\"Failed decoding PNG inputs: " + json_escape(err) + "\"}";
+        }
+        const auto m = haven_diff::compute_image_parity(img_a, img_b);
+        if (!m.valid) {
+            http_status = 400;
+            return "{\"error\":\"Image dimension mismatch\"}";
+        }
+        http_status = 200;
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(5)
+           << "{\"ok\":true,\"cosine\":" << m.cosine << ",\"ssim\":" << m.ssim
+           << ",\"psnr_db\":" << m.psnr_db << ",\"mse\":" << m.mse
+           << ",\"max_abs_diff\":" << m.max_abs_diff << "}";
+        return os.str();
+    }
+
 private:
     bool load_checkpoint_locked(const std::string& path, std::string& error) {
         auto ar = haven_diff::WeightArchive::open(path, error);
@@ -997,6 +1138,11 @@ private:
     mutable std::mutex hmb_mtx_;
     haven_diff::HavenMemoryVault hmb_;
     std::unique_ptr<haven_diff::WeightArchive> ext_vae_archive_;
+    std::unique_ptr<haven_diff::WeightArchive> sdxl_vae_archive_;
+    std::unique_ptr<haven_diff::WeightArchive> flux_vae_archive_;
+    std::unique_ptr<haven_diff::WeightArchive> t5_archive_;
+    std::unique_ptr<haven_diff::WeightArchive> clip_archive_;
+    std::shared_ptr<haven_diff::T5SentencePieceTokenizer> spiece_tokenizer_;
     std::unique_ptr<haven_diff::WeightArchive> esrgan_archive_;
     std::unique_ptr<haven_diff::EsrganUpscaler> esrgan_;
 
@@ -1250,6 +1396,9 @@ void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const st
         } else if (req.path == "/api/upscale") {
             const std::string resp = engine.handle_upscale(body, code);
             send_json(client_sock, code, resp);
+        } else if (req.path == "/api/parity") {
+            const std::string resp = engine.handle_parity(body, code);
+            send_json(client_sock, code, resp);
         } else {
             send_json(client_sock, 404, "{\"error\":\"Unknown POST endpoint\"}");
         }
@@ -1267,15 +1416,20 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string opt = argv[i];
         if (opt == "--help" || opt == "-h") {
-            std::cout << "haven-diff-server v0.6.0 — Clean-Room Sovereign Diffusion HTTP/SSE Server\n"
+            std::cout << "haven-diff-server v0.7.0 — Clean-Room Sovereign Diffusion HTTP/SSE Server\n"
                       << "Usage: haven-diff-server [options]\n"
                       << "  --host <127.0.0.1>          Bind address\n"
                       << "  --port <1234>               Listening TCP port\n"
-                      << "  --model <ckpt>              Default checkpoint (.safetensors / .gguf)\n"
-                      << "  --vae <vae>                 Optional external AutoencoderKL VAE\n"
+                      << "  --model <ckpt>              Default checkpoint (SD1.5 / SDXL / Flux / HavenBundle)\n"
+                      << "  --vae <vae>                 Optional default external AutoencoderKL VAE\n"
+                      << "  --sdxl-vae <vae>            Optional SDXL VAE auto-attached on SDXL checkpoints\n"
+                      << "  --flux-vae <vae>            Optional 16ch Flux VAE auto-attached on Flux checkpoints\n"
+                      << "  --t5 <t5-xxl>               Optional T5-XXL archive for Flux checkpoints\n"
+                      << "  --clip <clip-l>             Optional CLIP-L archive for Flux checkpoints\n"
+                      << "  --spiece <spiece.model>     Optional T5 SentencePiece model/tokenizer.json\n"
                       << "  --bpe <merges.txt>          CLIP BPE merges file (auto-detected if omitted)\n"
                       << "  --models-dir <dir>          Directory to scan for selectable checkpoints\n"
-                      << "  --loras-dir <dir>           Directory to scan for live LoRA overlays\n"
+                      << "  --loras-dir <dir>           Directory to scan for live Multi-LoRA overlays\n"
                       << "  --hmb <vault.hmb>           Optional HAVENMEM v2 vault for /v1/nb/plan\n"
                       << "  --esrgan <model>            Optional RRDBNet ESRGAN Safetensors/GGUF upscaler\n"
                       << "  --gallery-dir <dir>         Output PNG gallery folder (default: haven_gallery)\n"
@@ -1287,6 +1441,11 @@ int main(int argc, char** argv) {
         else if (opt == "--port") cfg.port = std::atoi(argv[++i]);
         else if (opt == "--model") cfg.model_path = argv[++i];
         else if (opt == "--vae") cfg.vae_path = argv[++i];
+        else if (opt == "--sdxl-vae") cfg.sdxl_vae_path = argv[++i];
+        else if (opt == "--flux-vae") cfg.flux_vae_path = argv[++i];
+        else if (opt == "--t5") cfg.t5_path = argv[++i];
+        else if (opt == "--clip") cfg.clip_path = argv[++i];
+        else if (opt == "--spiece") cfg.spiece_path = argv[++i];
         else if (opt == "--bpe") cfg.bpe_path = argv[++i];
         else if (opt == "--models-dir") cfg.models_dir = argv[++i];
         else if (opt == "--loras-dir") cfg.loras_dir = argv[++i];
@@ -1307,7 +1466,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    std::cout << "haven-diff-server v0.6.0 (Clean-Room ISO C++20)\n";
+    std::cout << "haven-diff-server v0.7.0 (Clean-Room ISO C++20)\n";
     HavenServerEngine engine(cfg);
     std::string err;
     if (!engine.initialize(err)) {

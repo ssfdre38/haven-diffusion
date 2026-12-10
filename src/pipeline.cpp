@@ -35,6 +35,7 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
     if (!text_encoder_->encode(req.prompt, cond, error)) {
         return false;
     }
+    cond.guidance = req.guidance;
 
     const bool use_cfg = (req.cfg_scale > 1.0f + 1e-4f);
     Conditioning uncond;
@@ -42,6 +43,7 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
         if (!text_encoder_->encode(req.negative_prompt, uncond, error)) {
             return false;
         }
+        uncond.guidance = req.guidance;
     }
 
     const int lat_c = denoiser_->latent_channels();
@@ -66,6 +68,9 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
     const bool is_img2img = req.init_image.valid();
     const bool is_inpaint = is_img2img && req.mask_image.valid();
 
+    const bool is_flow = (req.sampler == SamplerKind::RectifiedFlow ||
+                          req.sampler == SamplerKind::RectifiedFlowHeun);
+
     if (is_img2img) {
         if (!vae_encoder_) {
             error = "img2img/inpainting requires an IVaeEncoder attached to DiffusionSession";
@@ -87,7 +92,7 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
 
         const float s0 = static_cast<float>(sched[static_cast<size_t>(start_step)].sigma);
         const float* orig_p = orig_latent.f32_data();
-        if (req.sampler == SamplerKind::RectifiedFlow) {
+        if (is_flow) {
             for (size_t i = 0; i < lat_count; ++i) {
                 lat_ptr[i] = (1.0f - s0) * orig_p[i] + s0 * init_noise[i];
             }
@@ -111,7 +116,7 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
         }
     } else {
         const float sigma_init = static_cast<float>(sched.front().sigma);
-        if (req.sampler == SamplerKind::RectifiedFlow) {
+        if (is_flow) {
             std::memcpy(lat_ptr, init_noise.data(), lat_count * sizeof(float));
         } else {
             for (size_t i = 0; i < lat_count; ++i) {
@@ -169,13 +174,43 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
             }
         }
 
-        scheduler.step(step,
-                       eps_cond.f32_data(),
-                       lat_ptr,
-                       lat_count,
-                       &rng,
-                       pred_type,
-                       prev_denoised.raw_data() ? prev_denoised.f32_data() : nullptr);
+        if (req.sampler == SamplerKind::RectifiedFlowHeun && st.sigma_next > 1e-6) {
+            // 2nd-order Heun predictor-corrector ODE step
+            const float dt = static_cast<float>(st.sigma_next - st.sigma);
+            TensorBuffer x_pred(DType::F32, {1, lat_c, lat_h, lat_w});
+            float* xp = x_pred.f32_data();
+            const float* v1 = eps_cond.f32_data();
+            for (size_t i = 0; i < lat_count; ++i) {
+                xp[i] = lat_ptr[i] + dt * v1[i];
+            }
+            TensorBuffer v2_cond(DType::F32, {1, lat_c, lat_h, lat_w});
+            if (!denoiser_->predict(x_pred, st.sigma_next * 1000.0, cond, v2_cond, error)) {
+                return false;
+            }
+            if (use_cfg) {
+                if (!denoiser_->predict(x_pred, st.sigma_next * 1000.0, uncond, eps_uncond, error)) {
+                    return false;
+                }
+                float* c2 = v2_cond.f32_data();
+                const float* u2 = eps_uncond.f32_data();
+                const float w = req.cfg_scale;
+                for (size_t i = 0; i < lat_count; ++i) {
+                    c2[i] = u2[i] + w * (c2[i] - u2[i]);
+                }
+            }
+            const float* v2 = v2_cond.f32_data();
+            for (size_t i = 0; i < lat_count; ++i) {
+                lat_ptr[i] += 0.5f * dt * (v1[i] + v2[i]);
+            }
+        } else {
+            scheduler.step(step,
+                           eps_cond.f32_data(),
+                           lat_ptr,
+                           lat_count,
+                           &rng,
+                           pred_type,
+                           prev_denoised.raw_data() ? prev_denoised.f32_data() : nullptr);
+        }
 
         // Inpainting mask blend: keep unmasked regions anchored to original latent trajectory
         if (is_inpaint) {
@@ -187,7 +222,7 @@ bool DiffusionSession::generate(const GenerationRequest& req, ImageRgb8& out_ima
                     const float m = lat_mask[px];
                     const float orig_noised = (sn <= 1e-6f)
                         ? orig_p[idx]
-                        : (req.sampler == SamplerKind::RectifiedFlow
+                        : (is_flow
                             ? ((1.0f - sn) * orig_p[idx] + sn * init_noise[idx])
                             : (orig_p[idx] + sn * init_noise[idx]));
                     lat_ptr[idx] = m * lat_ptr[idx] + (1.0f - m) * orig_noised;
@@ -244,28 +279,45 @@ bool save_png(const std::string& path, const ImageRgb8& image, std::string& erro
 
 ModelFamily detect_model_family(const WeightArchive& archive) noexcept {
     const auto& meta = archive.metadata();
-    auto arch_it = meta.find("general.architecture");
-    if (arch_it != meta.end()) {
-        const std::string& arch = arch_it->second;
-        if (arch.find("diffusion_forge") != std::string::npos || arch.find("haven_dit") != std::string::npos) {
+    for (const char* key : {"general.architecture", "modelspec.architecture", "diffusion.source_architecture"}) {
+        auto it = meta.find(key);
+        if (it == meta.end()) continue;
+        const std::string& arch = it->second;
+        if (arch.find("diffusion_forge") != std::string::npos ||
+            arch.find("haven_dit") != std::string::npos ||
+            arch.find("haven_bundle") != std::string::npos ||
+            arch.find("HavenBundle") != std::string::npos ||
+            arch.find("HavenDit") != std::string::npos) {
             return ModelFamily::DiffusionForgeDiT;
         }
-        if (arch.find("flux") != std::string::npos) return ModelFamily::FluxDiT;
-        if (arch.find("sdxl") != std::string::npos) return ModelFamily::Sdxl;
-        if (arch.find("sd1") != std::string::npos) return ModelFamily::Sd15;
+        if (arch.find("flux") != std::string::npos || arch.find("Flux") != std::string::npos) {
+            return ModelFamily::FluxDiT;
+        }
+        if (arch.find("sdxl") != std::string::npos || arch.find("Sdxl") != std::string::npos) {
+            return ModelFamily::Sdxl;
+        }
+        if (arch.find("sd1") != std::string::npos || arch.find("Sd15") != std::string::npos) {
+            return ModelFamily::Sd15;
+        }
     }
 
     bool has_sd_unet = false;
     bool has_vae = false;
     bool has_text = false;
     bool has_taesd = false;
+    bool has_patch_embed = false;
+    bool has_t_embedder = false;
 
     for (const auto& e : archive.entries()) {
         const auto& n = e.name;
         if (n.find("forge_dit.") != std::string::npos ||
-            n.find("dit.blocks.0.adaLN") != std::string::npos) {
+            n.find("dit.patch_embed.weight") != std::string::npos ||
+            n.find("dit.blocks.0.adaLN") != std::string::npos ||
+            n.find("blocks.0.adaLN_modulation.") != std::string::npos) {
             return ModelFamily::DiffusionForgeDiT;
         }
+        if (n == "patch_embed.weight") has_patch_embed = true;
+        if (n == "t_embedder.mlp.0.weight") has_t_embedder = true;
         if (n.find("double_blocks.") != std::string::npos ||
             n.find("img_in.weight") != std::string::npos) {
             return ModelFamily::FluxDiT;
@@ -280,7 +332,8 @@ ModelFamily detect_model_family(const WeightArchive& archive) noexcept {
             has_sd_unet = true;
         }
         if (n.find("decoder.conv_in.weight") != std::string::npos ||
-            n.find("encoder.conv_in.weight") != std::string::npos) {
+            n.find("encoder.conv_in.weight") != std::string::npos ||
+            n.find("post_quant_conv.weight") != std::string::npos) {
             has_vae = true;
         }
         if (n.find("decoder.layers.") != std::string::npos ||
@@ -289,11 +342,14 @@ ModelFamily detect_model_family(const WeightArchive& archive) noexcept {
             has_taesd = true;
         }
         if (n.find("text_model.encoder.layers.") != std::string::npos ||
-            n.find("cond_stage_model.transformer.") != std::string::npos) {
+            n.find("cond_stage_model.transformer.") != std::string::npos ||
+            n.find("encoder.block.0.layer.0.") != std::string::npos ||
+            n.find("token_emb.weight") != std::string::npos) {
             has_text = true;
         }
     }
 
+    if (has_patch_embed && has_t_embedder) return ModelFamily::DiffusionForgeDiT;
     if (has_sd_unet) return ModelFamily::Sd15;
     if (has_vae || has_taesd) return ModelFamily::VaeStandalone;
     if (has_text) return ModelFamily::TextEncoderStandalone;
