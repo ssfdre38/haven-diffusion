@@ -16,6 +16,13 @@ out/
 *.pth
 *.png
 *.jpg
+*.jpeg
+*.webp
+*.bmp
 *.ppm
 *.hmb
 haven_gallery/
+haven-output/
+haven_output/
+output/
+outputs/
