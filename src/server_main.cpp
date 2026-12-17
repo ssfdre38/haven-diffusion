@@ -52,6 +52,7 @@ static void close_socket(SocketHandle s) noexcept { if (s != INVALID_SOCKET) clo
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,17 +64,52 @@ static void close_socket(SocketHandle s) noexcept { if (s >= 0) close(s); }
 namespace {
 
 std::atomic<bool> g_running{true};
-std::atomic<SocketHandle> g_listen_sock{kInvalidSocket};
+static constexpr size_t kMaxListenSockets = 16;
+std::atomic<SocketHandle> g_listen_socks[kMaxListenSockets];
+
+void init_listen_slots() {
+    for (size_t i = 0; i < kMaxListenSockets; ++i) {
+        g_listen_socks[i].store(kInvalidSocket, std::memory_order_relaxed);
+    }
+}
+
+void close_all_listen_sockets() {
+    for (size_t i = 0; i < kMaxListenSockets; ++i) {
+        const SocketHandle s = g_listen_socks[i].exchange(kInvalidSocket);
+        if (s != kInvalidSocket) close_socket(s);
+    }
+}
 
 void handle_signal(int) {
     g_running.store(false);
-    const SocketHandle s = g_listen_sock.exchange(kInvalidSocket);
-    if (s != kInvalidSocket) close_socket(s);
+    close_all_listen_sockets();
 }
 
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+std::vector<std::string> parse_bind_hosts(const std::string& raw) {
+    std::vector<std::string> hosts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t sep = raw.find_first_of(",;", start);
+        std::string token = (sep == std::string::npos) ? raw.substr(start) : raw.substr(start, sep - start);
+        size_t f = token.find_first_not_of(" \t\r\n");
+        size_t l = token.find_last_not_of(" \t\r\n");
+        if (f != std::string::npos && l != std::string::npos) {
+            token = token.substr(f, l - f + 1);
+            if (to_lower(token) == "localhost") token = "127.0.0.1";
+            if (!token.empty() && std::find(hosts.begin(), hosts.end(), token) == hosts.end()) {
+                hosts.push_back(token);
+            }
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    if (hosts.empty()) hosts.push_back("127.0.0.1");
+    return hosts;
 }
 
 bool ends_with_ci(const std::string& s, const std::string& suf) {
@@ -576,7 +612,10 @@ bool save_config_file(const std::filesystem::path& path, const ServerConfig& cfg
 }
 
 void open_studio_in_browser(const std::string& host, int port) {
-    const std::string open_host = (host.empty() || host == "0.0.0.0" || host == "::") ? "127.0.0.1" : host;
+    std::string open_host = host;
+    const size_t sep = open_host.find_first_of(",;");
+    if (sep != std::string::npos) open_host = open_host.substr(0, sep);
+    if (open_host.empty() || open_host == "0.0.0.0" || open_host == "::") open_host = "127.0.0.1";
     const std::string url = "http://" + open_host + ":" + std::to_string(port) + "/";
 #ifdef _WIN32
     ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1782,6 +1821,7 @@ int main(int argc, char** argv) {
     load_config_file(cfg_path, cfg);
     apply_env_overrides(cfg);
 
+    bool cli_host_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string opt = argv[i];
         if (opt == "--version" || opt == "-v") {
@@ -1808,7 +1848,7 @@ int main(int argc, char** argv) {
                       << "  --version | --license       Print version/backend or multi-license summary\n"
                       << "  --open                      Open Haven Diffusion Studio automatically in default browser\n"
                       << "  --save-config               Persist host/port/folders to " << cfg_path.string() << "\n"
-                      << "  --host <127.0.0.1>          Bind address\n"
+                      << "  --host <ip[,ip2,...]>       Bind address(es), e.g. 127.0.0.1 or 127.0.0.1,100.95.198.162\n"
                       << "  --port <1234>               Listening TCP port\n"
                       << "  --model <ckpt>              Default checkpoint (SD1.5 / SDXL / Flux / HavenBundle)\n"
                       << "  --vae <vae>                 Optional default external AutoencoderKL VAE\n"
@@ -1829,7 +1869,11 @@ int main(int argc, char** argv) {
         if (opt == "--open") { cfg.open_browser = true; continue; }
         if (opt == "--save-config") { cfg.save_config = true; continue; }
         if (i + 1 >= argc) break;
-        if (opt == "--host") cfg.host = argv[++i];
+        if (opt == "--host") {
+            const std::string val = argv[++i];
+            if (!cli_host_set) { cfg.host = val; cli_host_set = true; }
+            else { cfg.host += "," + val; }
+        }
         else if (opt == "--port") cfg.port = std::atoi(argv[++i]);
         else if (opt == "--model") cfg.model_path = argv[++i];
         else if (opt == "--vae") cfg.vae_path = argv[++i];
@@ -1880,35 +1924,55 @@ int main(int argc, char** argv) {
 
     const std::string studio_html = haven_diff::webui::get_studio_html();
 
-    SocketHandle srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv == kInvalidSocket) {
-        std::cerr << "Failed to create listening socket\n";
-        return 1;
+    init_listen_slots();
+    const std::vector<std::string> requested_hosts = parse_bind_hosts(cfg.host);
+    std::vector<SocketHandle> listen_socks;
+    std::vector<std::string> bound_hosts;
+
+    for (const std::string& h : requested_hosts) {
+        if (listen_socks.size() >= kMaxListenSockets) break;
+        SocketHandle srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (srv == kInvalidSocket) {
+            std::cerr << "Warning: failed to create socket for " << h << ":" << cfg.port << "\n";
+            continue;
+        }
+
+        int optval = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&optval), sizeof(optval));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+        if (inet_pton(AF_INET, h.c_str(), &addr.sin_addr) != 1) {
+            std::cerr << "Warning: invalid IPv4 bind address '" << h << "' — skipping.\n";
+            close_socket(srv);
+            continue;
+        }
+
+        if (bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(srv, 16) != 0) {
+            std::cerr << "Warning: failed binding/listening on " << h << ":" << cfg.port << "\n";
+            close_socket(srv);
+            continue;
+        }
+
+        g_listen_socks[listen_socks.size()].store(srv, std::memory_order_release);
+        listen_socks.push_back(srv);
+        bound_hosts.push_back(h);
     }
 
-    int optval = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&optval), sizeof(optval));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
-    if (inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-
-    if (bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(srv, 16) != 0) {
-        std::cerr << "Failed binding/listening on " << cfg.host << ":" << cfg.port << "\n";
-        close_socket(srv);
+    if (listen_socks.empty()) {
+        std::cerr << "Failed binding/listening on any requested host (" << cfg.host << "):" << cfg.port << "\n";
 #ifdef _WIN32
         WSACleanup();
 #endif
         return 1;
     }
 
-    g_listen_sock.store(srv);
-    std::cout << "  Listening  : http://" << cfg.host << ":" << cfg.port << "/\n"
-              << "  Models Dir : " << cfg.models_dir << "\n"
+    for (const std::string& bh : bound_hosts) {
+        std::cout << "  Listening  : http://" << bh << ":" << cfg.port << "/\n";
+    }
+    std::cout << "  Models Dir : " << cfg.models_dir << "\n"
               << "  LoRAs Dir  : " << cfg.loras_dir << "\n"
               << "  Gallery    : " << cfg.gallery_dir << "\n"
               << "  Endpoints  : GET / | /health | /api/telemetry | /api/events | /api/models | /api/loras | /api/gallery\n"
@@ -1916,24 +1980,45 @@ int main(int argc, char** argv) {
               << std::flush;
 
     if (cfg.open_browser) {
-        open_studio_in_browser(cfg.host, cfg.port);
+        open_studio_in_browser(bound_hosts.front(), cfg.port);
     }
 
     while (g_running.load()) {
-        sockaddr_in cli{};
-        socklen_t cli_len = sizeof(cli);
-        SocketHandle client = accept(srv, reinterpret_cast<sockaddr*>(&cli), &cli_len);
-        if (client == kInvalidSocket) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        SocketHandle max_fd = 0;
+        for (SocketHandle s : listen_socks) {
+            FD_SET(s, &rfds);
+#ifndef _WIN32
+            if (s > max_fd) max_fd = s;
+#endif
+        }
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000;
+        const int ready = select(static_cast<int>(max_fd) + 1, &rfds, nullptr, nullptr, &tv);
+        if (ready < 0) {
             if (!g_running.load()) break;
             continue;
         }
-        std::thread([client, &engine, &studio_html]() {
-            handle_client(client, engine, studio_html);
-        }).detach();
+        if (ready == 0) continue;
+
+        for (SocketHandle s : listen_socks) {
+            if (!FD_ISSET(s, &rfds)) continue;
+            sockaddr_in cli{};
+            socklen_t cli_len = sizeof(cli);
+            SocketHandle client = accept(s, reinterpret_cast<sockaddr*>(&cli), &cli_len);
+            if (client == kInvalidSocket) {
+                if (!g_running.load()) break;
+                continue;
+            }
+            std::thread([client, &engine, &studio_html]() {
+                handle_client(client, engine, studio_html);
+            }).detach();
+        }
     }
 
-    const SocketHandle rem = g_listen_sock.exchange(kInvalidSocket);
-    if (rem != kInvalidSocket) close_socket(rem);
+    close_all_listen_sockets();
 #ifdef _WIN32
     WSACleanup();
 #endif
