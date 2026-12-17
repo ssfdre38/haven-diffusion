@@ -161,13 +161,22 @@ bool LoraStack::add_lora(const std::string& path,
 
     for (const auto& e : lora_ar->entries()) {
         const auto& n = e.name;
-        if (n.size() > 17 && n.compare(n.size() - 17, 17, ".lora_down.weight") == 0) {
-            pairs[n.substr(0, n.size() - 17)].down = lora_ar->find_tensor(n);
-        } else if (n.size() > 15 && n.compare(n.size() - 15, 15, ".lora_up.weight") == 0) {
-            pairs[n.substr(0, n.size() - 15)].up = lora_ar->find_tensor(n);
-        } else if (n.size() > 6 && n.compare(n.size() - 6, 6, ".alpha") == 0) {
-            pairs[n.substr(0, n.size() - 6)].alpha = lora_ar->find_tensor(n);
-        }
+        auto match_suf = [&](const char* suf, size_t slen, auto setter) -> bool {
+            if (n.size() > slen && n.compare(n.size() - slen, slen, suf) == 0) {
+                setter(pairs[n.substr(0, n.size() - slen)], lora_ar->find_tensor(n));
+                return true;
+            }
+            return false;
+        };
+        if (match_suf(".lora_down.weight", 17, [](PendingPair& p, auto tv) { p.down = tv; })) continue;
+        if (match_suf(".lora_up.weight", 15, [](PendingPair& p, auto tv) { p.up = tv; })) continue;
+        if (match_suf(".lora_A.weight", 14, [](PendingPair& p, auto tv) { p.down = tv; })) continue;
+        if (match_suf(".lora_B.weight", 14, [](PendingPair& p, auto tv) { p.up = tv; })) continue;
+        if (match_suf(".lora_A.default.weight", 22, [](PendingPair& p, auto tv) { p.down = tv; })) continue;
+        if (match_suf(".lora_B.default.weight", 22, [](PendingPair& p, auto tv) { p.up = tv; })) continue;
+        if (match_suf(".lora.down.weight", 17, [](PendingPair& p, auto tv) { p.down = tv; })) continue;
+        if (match_suf(".lora.up.weight", 15, [](PendingPair& p, auto tv) { p.up = tv; })) continue;
+        if (match_suf(".alpha", 6, [](PendingPair& p, auto tv) { p.alpha = tv; })) continue;
     }
 
     size_t matched = 0;
@@ -194,30 +203,27 @@ bool LoraStack::add_lora(const std::string& path,
             return false;
         };
 
-        if (stem.rfind("lora_unet_", 0) == 0) {
-            const std::string rest = stem.substr(10);
-            if (!try_match("model_diffusion_model_" + rest)) {
-                const std::string translated = translate_diffusers_unet_key(rest, is_sdxl);
-                if (!try_match(translated) && translated.find("_2_conv") != std::string::npos) {
-                    // Fallback for blocks where upsample is sub-index 1 instead of 2
+        auto match_unet_rest = [&](const std::string& raw_rest) {
+            const std::string rest = to_underscore_key(raw_rest);
+            auto try_unet = [&](const std::string& r) -> bool {
+                if (try_match("model_diffusion_model_" + r)) return true;
+                const std::string translated = translate_diffusers_unet_key(r, is_sdxl);
+                if (try_match(translated)) return true;
+                if (translated.find("_2_conv") != std::string::npos) {
                     std::string alt = translated;
                     alt.replace(alt.find("_2_conv"), 7, "_1_conv");
-                    try_match(alt);
+                    if (try_match(alt)) return true;
                 }
+                return false;
+            };
+            if (!try_unet(rest) && rest.size() > 7 && rest.compare(rest.size() - 7, 7, "_to_out") == 0) {
+                try_unet(rest + "_0");
             }
-        } else if (stem.rfind("lora_te_", 0) == 0) {
-            const std::string rest = stem.substr(8);
-            if (!try_match("cond_stage_model_transformer_" + rest)) {
-                try_match("conditioner_embedders_0_transformer_" + rest);
-            }
-        } else if (stem.rfind("lora_te1_", 0) == 0) {
-            const std::string rest = stem.substr(9);
-            if (!try_match("conditioner_embedders_0_transformer_" + rest)) {
-                try_match("cond_stage_model_transformer_" + rest);
-            }
-        } else if (stem.rfind("lora_te2_", 0) == 0) {
+        };
+
+        auto match_te2_rest = [&](const std::string& raw_rest) {
             // Map HF-style OpenCLIP LoRA keys (`text_model_encoder_layers_L_...`) -> OpenCLIP `resblocks.L.*`
-            const std::string rest = stem.substr(9);
+            const std::string rest = to_underscore_key(raw_rest);
             const std::string prefix = "text_model_encoder_layers_";
             if (rest.rfind(prefix, 0) == 0) {
                 size_t p = prefix.size();
@@ -250,6 +256,37 @@ bool LoraStack::add_lora(const std::string& path,
                     target_name.clear();
                 }
             }
+        };
+
+        if (stem.rfind("lora_unet_", 0) == 0) {
+            match_unet_rest(stem.substr(10));
+        } else if (stem.rfind("base_model.model.unet.", 0) == 0) {
+            match_unet_rest(stem.substr(22));
+        } else if (stem.rfind("unet.", 0) == 0) {
+            match_unet_rest(stem.substr(5));
+        } else if (stem.rfind("model.diffusion_model.", 0) == 0) {
+            match_unet_rest(stem.substr(22));
+        } else if (stem.rfind("diffusion_model.", 0) == 0) {
+            match_unet_rest(stem.substr(16));
+        } else if (stem.rfind("lora_te_", 0) == 0) {
+            const std::string rest = to_underscore_key(stem.substr(8));
+            if (!try_match("cond_stage_model_transformer_" + rest)) {
+                try_match("conditioner_embedders_0_transformer_" + rest);
+            }
+        } else if (stem.rfind("lora_te1_", 0) == 0) {
+            const std::string rest = to_underscore_key(stem.substr(9));
+            if (!try_match("conditioner_embedders_0_transformer_" + rest)) {
+                try_match("cond_stage_model_transformer_" + rest);
+            }
+        } else if (stem.rfind("text_encoder.", 0) == 0 || stem.rfind("text_encoder_1.", 0) == 0) {
+            const std::string rest = to_underscore_key(stem.substr(stem.find('.') + 1));
+            if (!try_match("cond_stage_model_transformer_" + rest)) {
+                try_match("conditioner_embedders_0_transformer_" + rest);
+            }
+        } else if (stem.rfind("lora_te2_", 0) == 0) {
+            match_te2_rest(stem.substr(9));
+        } else if (stem.rfind("text_encoder_2.", 0) == 0) {
+            match_te2_rest(stem.substr(15));
         } else {
             // Direct key fallback
             try_match(to_underscore_key(stem));
@@ -282,7 +319,7 @@ const std::vector<LoraDelta>* LoraStack::find_deltas(const std::string& base_ten
 // ============================================================================
 
 LoraOverlayBackend::LoraOverlayBackend(IDiffBackend& inner, const LoraStack& stack)
-    : inner_(&inner), stack_(&stack), arena_(8u * 1024u * 1024u) {}
+    : inner_(&inner), stack_(&stack), arena_(32u * 1024u * 1024u) {}
 
 bool LoraOverlayBackend::linear(const float* input,
                                 const TensorView& weight,
@@ -296,7 +333,8 @@ bool LoraOverlayBackend::linear(const float* input,
     const size_t N = static_cast<size_t>(weight.shape.dims[0]);
     const size_t K = static_cast<size_t>(weight.shape.dims[1]);
 
-    ScopedScratch scope(arena_);
+    // Tile across M so high-resolution spatial layers (e.g., 512x768 ff.net.0.proj where M=6144, d_out=2560 -> 60MB!)
+    // NEVER overflow the scratch arena and stay L3-cache hot at any resolution (SD1.5, SDXL, Flux).
     for (const auto& d : *deltas) {
         // Normalize 4D [out, in, 1, 1] LoRA weights (common for proj_in/proj_out) to 2D
         TensorView down2d = d.down;
@@ -317,20 +355,33 @@ bool LoraOverlayBackend::linear(const float* input,
         const size_t off = static_cast<size_t>(d.out_slice_offset);
         if (off + d_out > N) continue;
 
-        ScopedScratch inner_scope(arena_);
-        float* mid = arena_.allocate<float>(M * rank);
-        float* add = arena_.allocate<float>(M * d_out);
-        if (!mid || !add) return false;
-
-        if (!inner_->linear(input, down2d, nullptr, mid, M)) return false;
-        if (!inner_->linear(mid, up2d, nullptr, add, M)) return false;
-
+        // Compute safe tile size fitting comfortably inside <= 8 MB scratch per tile
+        const size_t floats_per_row = rank + d_out;
+        const size_t max_tile = std::max<size_t>(1u, std::min<size_t>(M, (2u * 1024u * 1024u) / std::max<size_t>(1u, floats_per_row)));
         const float sc = d.scale;
-        for (size_t m = 0; m < M; ++m) {
-            float* dst_row = output + m * N + off;
-            const float* add_row = add + m * d_out;
-            for (size_t n = 0; n < d_out; ++n) {
-                dst_row[n] += sc * add_row[n];
+
+        for (size_t m0 = 0; m0 < M; m0 += max_tile) {
+            const size_t tile = std::min(max_tile, M - m0);
+            ScopedScratch inner_scope(arena_);
+            float* mid = arena_.allocate<float>(tile * rank);
+            float* add = arena_.allocate<float>(tile * d_out);
+            std::vector<float> mid_fb, add_fb;
+            if (!mid || !add) {
+                mid_fb.resize(tile * rank);
+                add_fb.resize(tile * d_out);
+                mid = mid_fb.data();
+                add = add_fb.data();
+            }
+
+            if (!inner_->linear(input + m0 * K, down2d, nullptr, mid, tile)) return false;
+            if (!inner_->linear(mid, up2d, nullptr, add, tile)) return false;
+
+            for (size_t dm = 0; dm < tile; ++dm) {
+                float* dst_row = output + (m0 + dm) * N + off;
+                const float* add_row = add + dm * d_out;
+                for (size_t n = 0; n < d_out; ++n) {
+                    dst_row[n] += sc * add_row[n];
+                }
             }
         }
     }
@@ -378,7 +429,13 @@ bool LoraOverlayBackend::conv2d_nchw(const float* input,
         ScopedScratch scope(ws);
         float* mid = ws.allocate<float>(static_cast<size_t>(rank) * spatial_out);
         float* add = ws.allocate<float>(static_cast<size_t>(c_out) * spatial_out);
-        if (!mid || !add) return false;
+        std::vector<float> mid_fb, add_fb;
+        if (!mid || !add) {
+            mid_fb.resize(static_cast<size_t>(rank) * spatial_out);
+            add_fb.resize(static_cast<size_t>(c_out) * spatial_out);
+            mid = mid_fb.data();
+            add = add_fb.data();
+        }
 
         if (!inner_->conv2d_nchw(input, d.down, nullptr, mid, c_in, h_in, w_in, rank, k_h, k_w, stride, padding, &ws)) {
             return false;

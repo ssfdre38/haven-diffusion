@@ -1100,21 +1100,52 @@ public:
         if (!single_lora.empty() && std::fabs(single_str) > 1e-4f) {
             req_loras.emplace_back(single_lora, single_str);
         }
+        std::vector<std::string> applied_lora_names;
+        std::vector<std::string> lora_warnings;
         if (!req_loras.empty()) {
             const auto avail_loras = scan_loras();
+            auto find_lora_path = [&](const std::string& req_name) -> std::pair<std::string, std::string> {
+                if (auto it = avail_loras.find(req_name); it != avail_loras.end()) {
+                    return {it->first, it->second};
+                }
+                const std::string low = to_lower(req_name);
+                for (const auto& [k, v] : avail_loras) {
+                    const std::string kl = to_lower(k);
+                    if (kl == low || kl == low + ".safetensors" || kl == low + ".gguf") {
+                        return {k, v};
+                    }
+                }
+                return {};
+            };
+
             for (const auto& [ln, ls] : req_loras) {
-                auto lit = avail_loras.find(ln);
-                if (lit == avail_loras.end()) {
-                    http_status = 404;
-                    return "{\"error\":\"LoRA not found: " + json_escape(ln) + "\"}";
+                auto [canon_name, lpath] = find_lora_path(ln);
+                if (lpath.empty()) {
+                    if (req_loras.size() == 1) {
+                        http_status = 404;
+                        return "{\"error\":\"LoRA not found: " + json_escape(ln) + "\"}";
+                    }
+                    lora_warnings.push_back("LoRA not found: " + ln);
+                    continue;
                 }
-                if (!lora_stack.add_lora(lit->second, ls, *active_archive_, err)) {
-                    http_status = 500;
-                    return "{\"error\":\"" + json_escape(err) + "\"}";
+                std::string lerr;
+                if (!lora_stack.add_lora(lpath, ls, *active_archive_, lerr)) {
+                    if (req_loras.size() == 1) {
+                        http_status = 500;
+                        return "{\"error\":\"" + json_escape(lerr) + "\"}";
+                    }
+                    lora_warnings.push_back(canon_name + ": " + lerr);
+                    continue;
                 }
+                applied_lora_names.push_back(canon_name);
             }
-            lora_backend = std::make_unique<haven_diff::LoraOverlayBackend>(*backend_, lora_stack);
-            active_be = lora_backend.get();
+            if (lora_stack.adapter_count() > 0) {
+                lora_backend = std::make_unique<haven_diff::LoraOverlayBackend>(*backend_, lora_stack);
+                active_be = lora_backend.get();
+            } else if (!lora_warnings.empty()) {
+                http_status = 500;
+                return "{\"error\":\"" + json_escape(lora_warnings.front()) + "\"}";
+            }
         }
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -1289,6 +1320,17 @@ public:
            << "\"family\":\"" << haven_diff::model_family_name(active_family_) << "\","
            << "\"loras_applied\":" << lora_stack.adapter_count() << ","
            << "\"lora_deltas\":" << lora_stack.total_delta_count() << ","
+           << "\"lora_names\":[";
+        for (size_t i = 0; i < applied_lora_names.size(); ++i) {
+            if (i) os << ",";
+            os << "\"" << json_escape(applied_lora_names[i]) << "\"";
+        }
+        os << "],\"lora_warnings\":[";
+        for (size_t i = 0; i < lora_warnings.size(); ++i) {
+            if (i) os << ",";
+            os << "\"" << json_escape(lora_warnings[i]) << "\"";
+        }
+        os << "],"
            << "\"width\":" << out_img.width << ","
            << "\"height\":" << out_img.height << ","
            << "\"sampler\":\"" << sampler_label(sampler) << "\","
