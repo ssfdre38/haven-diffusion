@@ -597,12 +597,15 @@ void open_studio_in_browser(const std::string& host, int port) {
 
 struct ProgressEvent {
     uint64_t seq = 0;
+    uint64_t gallery_rev = 0;
+    bool busy = false;
     std::string status = "idle";
     int step = 0;
     int total_steps = 0;
     double sigma = 0.0;
     double timestep = 0.0;
     std::string message = "Ready";
+    std::string latest_image;
 };
 
 class HavenServerEngine {
@@ -618,6 +621,14 @@ public:
         std::error_code ec;
         if (!cfg_.gallery_dir.empty()) {
             fs::create_directories(cfg_.gallery_dir, ec);
+            const auto existing = list_gallery();
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            gallery_rev_ = static_cast<uint64_t>(existing.size());
+            if (!existing.empty()) {
+                latest_image_ = existing.front();
+                prog_.latest_image = latest_image_;
+            }
+            prog_.gallery_rev = gallery_rev_;
         }
 
         if (cfg_.bpe_path.empty()) cfg_.bpe_path = auto_find_clip_merges();
@@ -778,7 +789,10 @@ public:
                 }
             }
         }
-        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second > b.second;
+        });
         std::vector<std::string> names;
         names.reserve(items.size());
         for (auto& kv : items) names.push_back(std::move(kv.second));
@@ -803,24 +817,48 @@ public:
         const uint64_t seq = ++file_seq_;
         const std::string name = "haven_" + tag + "_" + std::to_string(now_ms) + "_" + std::to_string(seq) + ".png";
         const std::filesystem::path p = std::filesystem::path(cfg_.gallery_dir) / name;
-        std::ofstream out(p, std::ios::binary);
-        if (out) {
+        {
+            std::ofstream out(p, std::ios::binary);
+            if (!out) return {};
             out.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
-            return name;
+            out.flush();
+            if (!out) return {};
         }
-        return {};
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            gallery_rev_++;
+            latest_image_ = name;
+        }
+        return name;
+    }
+
+    uint64_t gallery_revision() const {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        return gallery_rev_;
+    }
+
+    ProgressEvent current_event() const {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        ProgressEvent ev = prog_;
+        ev.busy = busy_;
+        ev.gallery_rev = gallery_rev_;
+        ev.latest_image = latest_image_;
+        return ev;
     }
 
     void publish_progress(const std::string& status, int step, int total, double sigma, double ts, const std::string& msg) {
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
             prog_.seq++;
+            prog_.gallery_rev = gallery_rev_;
+            prog_.busy = busy_;
             prog_.status = status;
             prog_.step = step;
             prog_.total_steps = total;
             prog_.sigma = sigma;
             prog_.timestep = ts;
             prog_.message = msg;
+            prog_.latest_image = latest_image_;
         }
         sse_cv_.notify_all();
     }
@@ -830,7 +868,11 @@ public:
         sse_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
             return prog_.seq != last_seq || !g_running.load();
         });
-        return prog_;
+        ProgressEvent ev = prog_;
+        ev.busy = busy_;
+        ev.gallery_rev = gallery_rev_;
+        ev.latest_image = latest_image_;
+        return ev;
     }
 
     std::string build_health_json() const {
@@ -857,6 +899,8 @@ public:
            << "\"esrgan_loaded\":" << (esrgan_ ? "true" : "false") << ","
            << "\"busy\":" << (busy_ ? "true" : "false") << ","
            << "\"total_generations\":" << total_generations_ << ","
+           << "\"gallery_rev\":" << gallery_rev_ << ","
+           << "\"latest_image\":\"" << json_escape(latest_image_) << "\","
            << "\"uptime_sec\":" << uptime << ","
            << "\"models_dir\":\"" << json_escape(cfg_.models_dir) << "\","
            << "\"loras_dir\":\"" << json_escape(cfg_.loras_dir) << "\","
@@ -1208,6 +1252,10 @@ public:
         }
 
         if (!ok) {
+            {
+                std::lock_guard<std::mutex> slk(state_mtx_);
+                busy_ = false;
+            }
             publish_progress("error", 0, steps, 0.0, 0.0, "Error: " + err);
             http_status = 500;
             return "{\"error\":\"" + json_escape(err) + "\"}";
@@ -1227,6 +1275,7 @@ public:
         {
             std::lock_guard<std::mutex> slk(state_mtx_);
             total_generations_++;
+            busy_ = false;
         }
         publish_progress("done", steps, steps, 0.0, 0.0, "Completed in " + std::to_string(elapsed_ms) + "ms");
 
@@ -1274,12 +1323,29 @@ public:
         const int target_h = std::clamp(static_cast<int>(std::lround(src.height * scale)), 16, 4096);
 
         std::lock_guard<std::mutex> lk(infer_mtx_);
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            busy_ = true;
+        }
+        struct UpscaleBusyReset {
+            HavenServerEngine* self;
+            ~UpscaleBusyReset() {
+                std::lock_guard<std::mutex> slk(self->state_mtx_);
+                self->busy_ = false;
+            }
+        } up_reset_guard{this};
+        publish_progress("upscaling", 0, 1, 0.0, 0.0, "Upscaling to " + std::to_string(target_w) + "x" + std::to_string(target_h) + "...");
         const auto t0 = std::chrono::steady_clock::now();
         haven_diff::ImageRgb8 dst;
         std::string method = "Mitchell-Netravali";
 
         if (esrgan_) {
             if (!esrgan_->upscale(src, dst, err, 128, 12, dehalo)) {
+                {
+                    std::lock_guard<std::mutex> slk(state_mtx_);
+                    busy_ = false;
+                }
+                publish_progress("error", 0, 1, 0.0, 0.0, "Upscale error: " + err);
                 http_status = 500;
                 return "{\"error\":\"" + json_escape(err) + "\"}";
             }
@@ -1294,6 +1360,11 @@ public:
 
         std::vector<uint8_t> png_bytes;
         if (!haven_diff::encode_png_memory(dst, png_bytes, err)) {
+            {
+                std::lock_guard<std::mutex> slk(state_mtx_);
+                busy_ = false;
+            }
+            publish_progress("error", 0, 1, 0.0, 0.0, "Upscale encode error: " + err);
             http_status = 500;
             return "{\"error\":\"" + json_escape(err) + "\"}";
         }
@@ -1301,6 +1372,11 @@ public:
         const std::string out_b64 = haven_diff::base64_encode(png_bytes.data(), png_bytes.size());
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
+        {
+            std::lock_guard<std::mutex> slk(state_mtx_);
+            busy_ = false;
+        }
+        publish_progress("done", 1, 1, 0.0, 0.0, "Upscaled (" + method + ") in " + std::to_string(elapsed_ms) + "ms");
 
         http_status = 200;
         std::ostringstream os;
@@ -1384,6 +1460,8 @@ private:
     bool model_loaded_ = false;
     bool busy_ = false;
     uint64_t total_generations_ = 0;
+    uint64_t gallery_rev_ = 0;
+    std::string latest_image_;
     ProgressEvent prog_;
     std::atomic<uint64_t> file_seq_{0};
 };
@@ -1420,12 +1498,16 @@ const char* status_text(int code) noexcept {
     }
 }
 
-void send_http_response(SocketHandle s, int status, const char* content_type, const void* body, size_t len) {
+void send_http_response(SocketHandle s, int status, const char* content_type, const void* body, size_t len, bool no_cache = false) {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
-        << "Content-Length: " << len << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
+        << "Content-Length: " << len << "\r\n";
+    if (no_cache) {
+        hdr << "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+            << "Pragma: no-cache\r\n";
+    }
+    hdr << "Access-Control-Allow-Origin: *\r\n"
         << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         << "Connection: close\r\n\r\n";
@@ -1435,7 +1517,7 @@ void send_http_response(SocketHandle s, int status, const char* content_type, co
 }
 
 void send_json(SocketHandle s, int status, const std::string& json) {
-    send_http_response(s, status, "application/json; charset=utf-8", json.data(), json.size());
+    send_http_response(s, status, "application/json; charset=utf-8", json.data(), json.size(), true);
 }
 
 struct HttpRequest {
@@ -1499,30 +1581,43 @@ bool read_http_request(SocketHandle s, HttpRequest& req) {
     return true;
 }
 
+std::string format_sse_event(const ProgressEvent& ev) {
+    std::ostringstream payload;
+    payload << "data: {\"seq\":" << ev.seq
+            << ",\"gallery_rev\":" << ev.gallery_rev
+            << ",\"busy\":" << (ev.busy ? "true" : "false")
+            << ",\"status\":\"" << json_escape(ev.status) << "\""
+            << ",\"step\":" << ev.step
+            << ",\"total_steps\":" << ev.total_steps
+            << ",\"sigma\":" << ev.sigma
+            << ",\"timestep\":" << ev.timestep
+            << ",\"message\":\"" << json_escape(ev.message) << "\""
+            << ",\"latest_image\":\"" << json_escape(ev.latest_image) << "\"}\n\n";
+    return payload.str();
+}
+
 void handle_sse_client(SocketHandle s, HavenServerEngine& engine) {
     const std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
+        "Cache-Control: no-cache, no-store\r\n"
+        "X-Accel-Buffering: no\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: keep-alive\r\n\r\n";
     if (!send_all(s, hdr.data(), hdr.size())) return;
 
-    uint64_t last_seq = 0;
+    // Immediately push current server & gallery state on connect so remote tabs sync right away
+    ProgressEvent cur = engine.current_event();
+    uint64_t last_seq = cur.seq;
+    const std::string init_chunk = format_sse_event(cur);
+    if (!send_all(s, init_chunk.data(), init_chunk.size())) return;
+
     while (g_running.load()) {
         const ProgressEvent ev = engine.wait_next_event(last_seq, 5000);
         if (!g_running.load()) break;
         if (ev.seq != last_seq) {
             last_seq = ev.seq;
-            std::ostringstream payload;
-            payload << "data: {\"seq\":" << ev.seq
-                    << ",\"status\":\"" << json_escape(ev.status) << "\""
-                    << ",\"step\":" << ev.step
-                    << ",\"total_steps\":" << ev.total_steps
-                    << ",\"sigma\":" << ev.sigma
-                    << ",\"timestep\":" << ev.timestep
-                    << ",\"message\":\"" << json_escape(ev.message) << "\"}\n\n";
-            const std::string chunk = payload.str();
+            const std::string chunk = format_sse_event(ev);
             if (!send_all(s, chunk.data(), chunk.size())) break;
         } else {
             static constexpr const char kPing[] = ": ping\n\n";
@@ -1545,7 +1640,7 @@ void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const st
     }
 
     if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
-        send_http_response(client_sock, 200, "text/html; charset=utf-8", studio_html.data(), studio_html.size());
+        send_http_response(client_sock, 200, "text/html; charset=utf-8", studio_html.data(), studio_html.size(), true);
     } else if (req.method == "GET" && req.path == "/health") {
         send_json(client_sock, 200, engine.build_health_json());
     } else if (req.method == "GET" && req.path == "/api/telemetry") {
@@ -1578,8 +1673,9 @@ void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const st
         send_json(client_sock, 200, os.str());
     } else if (req.method == "GET" && req.path == "/api/gallery") {
         const auto imgs = engine.list_gallery();
+        const uint64_t rev = engine.gallery_revision();
         std::ostringstream os;
-        os << "{\"images\":[";
+        os << "{\"rev\":" << rev << ",\"total\":" << imgs.size() << ",\"images\":[";
         for (size_t i = 0; i < imgs.size(); ++i) {
             if (i) os << ",";
             os << "\"" << json_escape(imgs[i]) << "\"";
