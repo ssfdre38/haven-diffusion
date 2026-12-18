@@ -49,7 +49,7 @@ Organizations purchasing a Haven Diffusion Commercial License receive:
 To request commercial pricing, evaluation terms, or an enterprise licensing agreement, contact:
 
 - **Copyright Holder:** Daniel Elliott (Barrer Software)
-- **Email:** `ssfdre38@gmail.com` (Subject: `Haven Diffusion Commercial License Inquiry`)
+- **Email:** `sales@barrersoftware.com` (Subject: `Haven Diffusion Commercial License Inquiry`)
 - **Repository:** https://github.com/ssfdre38/haven-diffusion
 
 Please include a brief description of your deployment model (embedded desktop, internal studio pipeline, or hosted API/agent backend), expected user or compute scale, and whether you require enterprise support or custom hardware backends.

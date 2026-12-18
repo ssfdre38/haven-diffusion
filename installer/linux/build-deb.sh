@@ -46,7 +46,7 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libstdc++6, libgomp1
 Recommends: xdg-utils, curl
-Maintainer: Daniel Elliott <ssfdre38@gmail.com>
+Maintainer: Daniel Elliott <daniel@barrersoftware.com>
 Homepage: https://grey-liquid.com/haven-diffusion.html
 Description: Clean-Room ISO C++20 Diffusion Inference Engine & Studio WebUI
  Zero-dependency sovereign ISO C++20 diffusion engine and embedded

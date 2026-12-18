@@ -51,7 +51,7 @@ Authorized partners with an executed Resell Commercial License may select from:
 To apply for commercial resale, marketplace listing, white-label hosting, or OEM redistribution rights, contact:
 
 - **Licensor:** Daniel Elliott (Barrer Software)
-- **Email:** `ssfdre38@gmail.com` (Subject: `Haven Diffusion Resell Commercial License Inquiry`)
+- **Email:** `sales@barrersoftware.com` (Subject: `Haven Diffusion Resell Commercial License Inquiry`)
 - **Repository:** https://github.com/ssfdre38/haven-diffusion
 
 Include your legal entity name, marketplace/platform or product URL, exact packaging/distribution mechanism (paid agent skill, metered API/MCP proxy, SaaS portal, or OEM bundle), proposed pricing model, and projected customer/invocation volume. **No resale or proprietary redistribution rights are granted until a written agreement is countersigned by Daniel Elliott.**
