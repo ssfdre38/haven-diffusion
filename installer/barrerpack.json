@@ -1,0 +1,117 @@
+{
+  "productId": "BarrerSoftware.HavenDiffusion",
+  "packageName": "haven-diffusion",
+  "displayName": "Haven Diffusion",
+  "version": "0.7.0",
+  "publisher": "Barrer Software (Grey Liquid Labs)",
+  "maintainer": "Barrer Software <support@barrersoftware.com>",
+  "homepage": "https://grey-liquid.com/haven-diffusion.html",
+  "supportUrl": "https://github.com/ssfdre38/haven-diffusion/issues",
+  "description": "Clean-Room ISO C++20 Diffusion Engine & Obsidian+Ember Studio",
+  "longDescription": "Haven Diffusion is a zero-dependency, clean-room ISO C++20 diffusion inference engine and embedded WebUI Studio by Barrer Software (Grey Liquid Labs).\nSupports SD 1.5, SDXL, Flux.1 + T5-XXL, DiffusionForge HavenBundles, live Multi-LoRA, and OpenAI HTTP/SSE serving with zero Python required.",
+  "licenseFile": "INSTALLER_LICENSE.txt",
+  "accentColorHex": "#FF6B35",
+  "excludeGlobs": [
+    "*.pdb",
+    "*.log"
+  ],
+  "windows": {
+    "defaultInstallDir": "%ProgramFiles%\\Barrer Software\\Haven Diffusion",
+    "dataDir": "%LOCALAPPDATA%\\HavenDiffusion",
+    "primaryExe": "haven-diff-server.exe",
+    "serverExe": "haven-diff-server.exe",
+    "defaultPort": 1234,
+    "portEnvVar": "HAVEN_DIFF_PORT",
+    "dataDirEnvVar": "HAVEN_DIFF_DATA_DIR",
+    "launchArgsTemplate": "--open --port {port}",
+    "autoStartArgsTemplate": "--port {port}",
+    "serviceArgsTemplate": "--host 127.0.0.1 --port {port}",
+    "autoStartRegistryName": "BarrerSoftwareHavenDiffusion",
+    "firewallRuleName": "Haven Diffusion Studio (TCP 1234)",
+    "serviceName": "HavenDiffusion",
+    "serviceDisplayName": "Haven Diffusion Engine (Barrer Software)",
+    "serviceDescription": "Clean-room ISO C++20 SD1.5/SDXL/FLUX & Multi-LoRA Diffusion Engine and WebUI Studio.",
+    "startMenuFolder": "Haven Diffusion",
+    "browserUrlTemplate": "http://127.0.0.1:{port}",
+    "launchLabel": "Launch Haven Diffusion Studio now",
+    "userDataDescription": "saved models, LoRAs, generated gallery, and server settings",
+    "enablePortPicker": true,
+    "enableAutoStartOption": false,
+    "enableFirewallOption": true,
+    "enableDesktopShortcutOption": true,
+    "enableAddToPathOption": true,
+    "enableServiceOption": true,
+    "enableLaunchAfterInstall": true,
+    "checkDockerAndJava": false,
+    "pathSubDirs": [
+      ""
+    ],
+    "createDirectories": [
+      "%USERPROFILE%\\HavenDiffusion\\models",
+      "%USERPROFILE%\\HavenDiffusion\\loras",
+      "%USERPROFILE%\\HavenDiffusion\\gallery"
+    ],
+    "preserveFilesOnUpgrade": [],
+    "processesToStop": [
+      "haven-diff-server"
+    ],
+    "shortcuts": [
+      {
+        "name": "Haven Diffusion Studio",
+        "target": "haven-diff-server.exe",
+        "arguments": "--open --port {port}",
+        "description": "Launch Haven Diffusion Studio (Embedded WebUI + OpenAI HTTP/SSE Server)",
+        "iconTarget": "haven-diffusion.ico",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Haven Diffusion Models Folder",
+        "target": "%USERPROFILE%\\HavenDiffusion\\models",
+        "arguments": "",
+        "description": "Drop SD1.5, SDXL, Flux.1, or DiffusionForge checkpoints here",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Uninstall Haven Diffusion",
+        "target": "Uninstall.exe",
+        "arguments": "--uninstall",
+        "description": "Uninstall Haven Diffusion",
+        "location": "StartMenu"
+      },
+      {
+        "name": "Haven Diffusion Studio",
+        "target": "haven-diff-server.exe",
+        "arguments": "--open --port {port}",
+        "description": "Launch Haven Diffusion Studio",
+        "iconTarget": "haven-diffusion.ico",
+        "location": "Desktop"
+      }
+    ]
+  },
+  "linux": {
+    "installPrefix": "/opt/haven-diffusion",
+    "configDir": "/etc/haven-diffusion",
+    "configFileName": "haven-diffusion.env",
+    "dataDir": "/var/lib/haven-diffusion",
+    "cliSymlink": "/usr/bin/haven-diff-server",
+    "cliTarget": "haven-diff-server",
+    "additionalCliSymlinks": [
+      "/usr/bin/haven-diff-cli=haven-diff-cli"
+    ],
+    "serviceUser": "havendiff",
+    "serviceName": "haven-diffusion",
+    "systemdUnitFile": "linux/haven-diffusion.service",
+    "defaultPort": 1234,
+    "section": "graphics",
+    "priority": "optional",
+    "depends": "libc6, libstdc++6, libgomp1",
+    "recommends": "ca-certificates",
+    "executables": [
+      "haven-diff-server",
+      "haven-diff-cli"
+    ],
+    "addUserToDockerGroup": false,
+    "openUfwPort": false,
+    "envFileTemplate": "# Haven Diffusion Configuration (managed by BarrerPack)\nHAVEN_DIFF_HOST=127.0.0.1\nHAVEN_DIFF_PORT={port}\nHAVEN_DIFF_DATA_DIR={dataDir}\n"
+  }
+}

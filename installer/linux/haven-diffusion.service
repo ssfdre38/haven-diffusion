@@ -1,0 +1,21 @@
+[Unit]
+Description=Haven Diffusion - Clean-Room ISO C++20 Diffusion Engine & Studio (Barrer Software)
+Documentation=https://grey-liquid.com/haven-diffusion.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=havendiff
+Group=havendiff
+WorkingDirectory=/opt/haven-diffusion
+Environment=HAVEN_DIFF_HOST=127.0.0.1
+Environment=HAVEN_DIFF_PORT=1234
+EnvironmentFile=-/etc/haven-diffusion/haven-diffusion.env
+ExecStart=/opt/haven-diffusion/haven-diff-server --host ${HAVEN_DIFF_HOST} --port ${HAVEN_DIFF_PORT}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
