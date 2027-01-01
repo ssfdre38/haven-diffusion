@@ -1579,26 +1579,73 @@ const char* status_text(int code) noexcept {
     }
 }
 
-void send_http_response(SocketHandle s, int status, const char* content_type, const void* body, size_t len, bool no_cache = false) {
+bool ct_equal(const std::string& a, const std::string& b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+std::string get_env_api_key() {
+    const char* k = std::getenv("HAVEN_DIFF_API_KEY");
+    return k ? std::string(k) : std::string();
+}
+
+std::string extract_origin_host(const std::string& origin) {
+    const size_t scheme = origin.find("://");
+    if (scheme == std::string::npos) return "";
+    size_t start = scheme + 3;
+    size_t end = origin.find_first_of("/?#", start);
+    std::string hostport = (end == std::string::npos) ? origin.substr(start) : origin.substr(start, end - start);
+    return to_lower(hostport);
+}
+
+std::string strip_port_lower(const std::string& hostport) {
+    std::string s = to_lower(hostport);
+    if (s.empty()) return s;
+    if (s.front() == '[') {
+        const size_t rb = s.find(']');
+        return (rb == std::string::npos) ? s : s.substr(0, rb + 1);
+    }
+    const size_t col = s.find(':');
+    return (col == std::string::npos) ? s : s.substr(0, col);
+}
+
+bool is_trusted_origin(const std::string& origin, const std::string& req_host) {
+    if (origin.empty()) return true; // Non-browser local/server caller
+    const std::string ohp = extract_origin_host(origin);
+    if (ohp.empty()) return false;
+    if (!req_host.empty() && ohp == to_lower(req_host)) return true;
+    const std::string h = strip_port_lower(ohp);
+    return h == "127.0.0.1" || h == "localhost" || h == "[::1]";
+}
+
+void send_http_response(SocketHandle s, int status, const char* content_type, const void* body, size_t len, bool no_cache = false, const std::string& trusted_origin = "") {
     std::ostringstream hdr;
     hdr << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
-        << "Content-Length: " << len << "\r\n";
+        << "Content-Length: " << len << "\r\n"
+        << "X-Content-Type-Options: nosniff\r\n";
     if (no_cache) {
         hdr << "Cache-Control: no-store, no-cache, must-revalidate\r\n"
             << "Pragma: no-cache\r\n";
     }
-    hdr << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        << "Connection: close\r\n\r\n";
+    if (!trusted_origin.empty()) {
+        hdr << "Access-Control-Allow-Origin: " << trusted_origin << "\r\n"
+            << "Vary: Origin\r\n"
+            << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    }
+    hdr << "Connection: close\r\n\r\n";
     const std::string h = hdr.str();
     if (!send_all(s, h.data(), h.size())) return;
     if (body && len > 0) send_all(s, static_cast<const char*>(body), len);
 }
 
-void send_json(SocketHandle s, int status, const std::string& json) {
-    send_http_response(s, status, "application/json; charset=utf-8", json.data(), json.size(), true);
+void send_json(SocketHandle s, int status, const std::string& json, const std::string& trusted_origin = "") {
+    send_http_response(s, status, "application/json; charset=utf-8", json.data(), json.size(), true, trusted_origin);
 }
 
 struct HttpRequest {
@@ -1677,14 +1724,19 @@ std::string format_sse_event(const ProgressEvent& ev) {
     return payload.str();
 }
 
-void handle_sse_client(SocketHandle s, HavenServerEngine& engine) {
-    const std::string hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache, no-store\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: keep-alive\r\n\r\n";
+void handle_sse_client(SocketHandle s, HavenServerEngine& engine, const std::string& trusted_origin = "") {
+    std::ostringstream hss;
+    hss << "HTTP/1.1 200 OK\r\n"
+        << "Content-Type: text/event-stream\r\n"
+        << "Cache-Control: no-cache, no-store\r\n"
+        << "X-Accel-Buffering: no\r\n"
+        << "X-Content-Type-Options: nosniff\r\n";
+    if (!trusted_origin.empty()) {
+        hss << "Access-Control-Allow-Origin: " << trusted_origin << "\r\n"
+            << "Vary: Origin\r\n";
+    }
+    hss << "Connection: keep-alive\r\n\r\n";
+    const std::string hdr = hss.str();
     if (!send_all(s, hdr.data(), hdr.size())) return;
 
     // Immediately push current server & gallery state on connect so remote tabs sync right away
@@ -1714,20 +1766,49 @@ void handle_client(SocketHandle client_sock, HavenServerEngine& engine, const st
         return;
     }
 
-    if (req.method == "OPTIONS") {
-        send_http_response(client_sock, 204, "text/plain", nullptr, 0);
+    const auto origin_it = req.headers.find("origin");
+    const std::string origin = (origin_it == req.headers.end()) ? "" : origin_it->second;
+    const auto host_it = req.headers.find("host");
+    const std::string req_host = (host_it == req.headers.end()) ? "" : host_it->second;
+
+    if (!is_trusted_origin(origin, req_host)) {
+        send_json(client_sock, 403, "{\"error\":\"Forbidden origin\"}");
         close_socket(client_sock);
         return;
     }
 
+    if (req.method == "OPTIONS") {
+        send_http_response(client_sock, 204, "text/plain", nullptr, 0, false, origin);
+        close_socket(client_sock);
+        return;
+    }
+
+    const std::string required_key = get_env_api_key();
+    const bool is_public_get = (req.method == "GET") && (req.path == "/" || req.path == "/index.html" || req.path == "/health");
+    if (!required_key.empty() && !is_public_get) {
+        std::string provided;
+        const auto auth_it = req.headers.find("authorization");
+        if (auth_it != req.headers.end() && auth_it->second.rfind("Bearer ", 0) == 0) {
+            provided = auth_it->second.substr(7);
+        } else {
+            const auto xk_it = req.headers.find("x-api-key");
+            if (xk_it != req.headers.end()) provided = xk_it->second;
+        }
+        if (!ct_equal(provided, required_key)) {
+            send_json(client_sock, 401, "{\"error\":\"Unauthorized\"}", origin);
+            close_socket(client_sock);
+            return;
+        }
+    }
+
     if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
-        send_http_response(client_sock, 200, "text/html; charset=utf-8", studio_html.data(), studio_html.size(), true);
+        send_http_response(client_sock, 200, "text/html; charset=utf-8", studio_html.data(), studio_html.size(), true, origin);
     } else if (req.method == "GET" && req.path == "/health") {
-        send_json(client_sock, 200, engine.build_health_json());
+        send_json(client_sock, 200, engine.build_health_json(), origin);
     } else if (req.method == "GET" && req.path == "/api/telemetry") {
-        send_json(client_sock, 200, engine.build_telemetry_json());
+        send_json(client_sock, 200, engine.build_telemetry_json(), origin);
     } else if (req.method == "GET" && req.path == "/api/events") {
-        handle_sse_client(client_sock, engine);
+        handle_sse_client(client_sock, engine, origin);
     } else if (req.method == "GET" && req.path == "/api/models") {
         const auto models = engine.scan_models();
         std::ostringstream os;
